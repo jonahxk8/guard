@@ -120,9 +120,8 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcLastRotationMs: null,
     fgBoardEnabled: false,
     fgBoardChannelId: null,
-    fgBoardMessageIds: { message: null, voice: null },
-    boardEmotesMessages: [],
-    boardEmotesVoice: [],
+    fgBoardMessageId: null,
+    boardEmotes: [],
     fgMains: {},
     ...partial,
   };
@@ -4820,7 +4819,7 @@ function makePostableChannel(id: string, name: string) {
 const BOARD_CHANNEL_ID = "141414141414141414";
 const BOARD_CHANNEL_B_ID = "151515151515151515";
 
-test("/fg top shows Bleed-style daily boards: badges, bold counts, role mentions, reset footer", async () => {
+test("/fg top shows the one combined Bleed-style board: badges, both numbers, plain reset footer", async () => {
   const roleIds = Array.from({ length: 12 }, (_, i) => `6000000000000000${String(i).padStart(2, "0")}`);
   const fgRoles: GuildSettings["fgRoles"] = {};
   const fgRoleOwners: Record<string, string> = {};
@@ -4847,37 +4846,29 @@ test("/fg top shows Bleed-style daily boards: badges, bold counts, role mentions
   assert.equal(replies.length, 1);
   assert.equal(replies[0].ephemeral, true);
   assert.deepEqual(replies[0].allowedMentions, { parse: [] });
-  assert.equal(replies[0].embeds?.length, 2);
-  // No Statbot leftovers anywhere in the reply.
+  assert.equal(replies[0].embeds?.length, 1);
+  // No Statbot leftovers, and no trace of the old two-board layout.
   assert.doesNotMatch(JSON.stringify(replies[0]), /Top FG roles|Server Lookback|all time|Top Message Crews/);
+  assert.doesNotMatch(JSON.stringify(replies[0]), /Daily Message Leaderboard|Daily Voice Leaderboard/);
+  assert.doesNotMatch(JSON.stringify(replies[0]), /<t:/);
 
-  const messageBoard = boardEmbedOf(replies[0], 0);
-  assert.equal(messageBoard.title, "Daily Message Leaderboard");
-  assert.match(messageBoard.footer?.text ?? "", /^Reset <t:\d+:R>$/);
-  const messageRows = (messageBoard.description ?? "").split("\n");
-  // Divider under the title, then the top 10 crews by messages today.
-  assert.equal(messageRows[0], "─".repeat(24));
-  assert.equal(messageRows.length, 11);
-  assert.equal(messageRows[1], `🥇 <@&${roleIds[11]}> - **11** messages`);
-  assert.equal(messageRows[2], `🥈 <@&${roleIds[10]}> - **10** messages`);
-  assert.equal(messageRows[3], `🥉 <@&${roleIds[9]}> - **9** messages`);
-  assert.equal(messageRows[4], `4️⃣ <@&${roleIds[8]}> - **8** messages`);
-  assert.equal(messageRows[10], `🔟 <@&${roleIds[2]}> - **2** messages`);
-
-  const voiceBoard = boardEmbedOf(replies[0], 1);
-  assert.equal(voiceBoard.title, "Daily Voice Leaderboard");
-  assert.match(voiceBoard.footer?.text ?? "", /^Reset <t:\d+:R>$/);
-  const voiceRows = (voiceBoard.description ?? "").split("\n");
-  assert.equal(voiceRows[0], "─".repeat(24));
-  // Even crews have 1 hour each; ties break on messages.
-  assert.equal(voiceRows.length, 7);
-  assert.equal(voiceRows[1], `🥇 <@&${roleIds[10]}> - **1.0** hours`);
-  assert.equal(voiceRows[2], `🥈 <@&${roleIds[8]}> - **1.0** hours`);
-  assert.equal(voiceRows[3], `🥉 <@&${roleIds[6]}> - **1.0** hours`);
-  assert.equal(voiceRows[6], `6️⃣ <@&${roleIds[0]}> - **1.0** hours`);
+  const board = boardEmbedOf(replies[0], 0);
+  assert.equal(board.title, "FG Leaderboard");
+  assert.equal(board.footer?.text, "Reset in a day");
+  const rows = (board.description ?? "").split("\n");
+  // Divider under the title, then the top 10 crews by combined score:
+  // crew i has i messages + (even ? 120 VC points : 0).
+  assert.equal(rows[0], "─".repeat(24));
+  assert.equal(rows.length, 11);
+  assert.equal(rows[1], `🥇 <@&${roleIds[10]}> - **10** msgs · **1h**`);
+  assert.equal(rows[2], `🥈 <@&${roleIds[8]}> - **8** msgs · **1h**`);
+  assert.equal(rows[3], `🥉 <@&${roleIds[6]}> - **6** msgs · **1h**`);
+  assert.equal(rows[6], `6️⃣ <@&${roleIds[0]}> - **0** msgs · **1h**`);
+  assert.equal(rows[7], `7️⃣ <@&${roleIds[11]}> - **11** msgs · **0h**`);
+  assert.equal(rows[10], `🔟 <@&${roleIds[5]}> - **5** msgs · **0h**`);
 });
 
-test("/fg top type filters to one board", async () => {
+test("/fg top has no type option: a type string is ignored and the one board is shown", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
@@ -4888,16 +4879,15 @@ test("/fg top type filters to one board", async () => {
   const activity = new ActivityStore(null);
   activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, "top-type-1", BOARD_TEXT_CHANNEL_ID);
 
-  const messages = createInteraction({ action: "top", strings: { type: "messages" } });
-  await handleFgCommand(withGuild(guild, messages.interaction), config.store, activity);
-  assert.equal(messages.replies[0].embeds?.length, 1);
-  assert.equal(boardEmbedOf(messages.replies[0], 0).title, "Daily Message Leaderboard");
-
-  const voice = createInteraction({ action: "top", strings: { type: "voice" } });
-  await handleFgCommand(withGuild(guild, voice.interaction), config.store, activity);
-  assert.equal(voice.replies[0].embeds?.length, 1);
-  assert.equal(boardEmbedOf(voice.replies[0], 0).title, "Daily Voice Leaderboard");
-  assert.equal(boardEmbedOf(voice.replies[0], 0).description, "No activity yet.");
+  // The old `type` option is gone from the slash command (see
+  // registration.test.ts); a stray type value changes nothing.
+  const { interaction, replies } = createInteraction({
+    action: "top",
+    strings: { type: "messages" },
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  assert.equal(replies[0].embeds?.length, 1);
+  assert.equal(boardEmbedOf(replies[0], 0).title, "FG Leaderboard");
 });
 
 test("/fg top timeframe windows exclude old activity", async () => {
@@ -4918,22 +4908,28 @@ test("/fg top timeframe windows exclude old activity", async () => {
   for (let i = 0; i < 7; i++) {
     activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - 40 * DAY_MS, `top-tf-old-${i}`, BOARD_TEXT_CHANNEL_ID);
   }
+  const footers = {
+    daily: "Reset in a day",
+    weekly: "Reset in a week",
+    monthly: "Reset in a month",
+  } as const;
   for (const timeframe of ["daily", "weekly", "monthly"] as const) {
     const { interaction, replies } = createInteraction({
       action: "top",
       strings: { timeframe },
     });
     await handleFgCommand(withGuild(guild, interaction), config.store, activity);
-    const title = `${timeframe === "daily" ? "Daily" : timeframe === "weekly" ? "Weekly" : "Monthly"} Message Leaderboard`;
-    assert.equal(boardEmbedOf(replies[0], 0).title, title);
+    const board = boardEmbedOf(replies[0], 0);
+    assert.equal(board.title, "FG Leaderboard");
+    assert.equal(board.footer?.text, footers[timeframe]);
     assert.match(
-      boardEmbedOf(replies[0], 0).description ?? "",
-      new RegExp(`^─{24}\n🥇 <@&${FG_ROLE_ID}> - \\*\\*5\\*\\* messages$`),
+      board.description ?? "",
+      new RegExp(`^─{24}\n🥇 <@&${FG_ROLE_ID}> - \\*\\*5\\*\\* msgs · \\*\\*0h\\*\\*$`),
     );
   }
 });
 
-test("/fg top counts use commas and voice hours use one decimal", async () => {
+test("/fg top counts use commas and compact hours", async () => {
   const roleB = "600000000000000099";
   const config = createStore(
     makeSettings({
@@ -4954,17 +4950,12 @@ test("/fg top counts use commas and voice hours use one decimal", async () => {
   activity.creditVc(GUILD_ID, roleB, MEMBER_ID, NOON_TODAY, NOON_TODAY + 5_400_000, BOARD_VC_CHANNEL_ID);
   const { interaction, replies } = createInteraction({ action: "top" });
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
-  assert.match(
-    boardEmbedOf(replies[0], 0).description ?? "",
-    new RegExp(`🥇 <@&${FG_ROLE_ID}> - \\*\\*1,510\\*\\* messages`),
-  );
-  assert.match(
-    boardEmbedOf(replies[0], 1).description ?? "",
-    new RegExp(`🥇 <@&${roleB}> - \\*\\*1\\.5\\*\\* hours`),
-  );
+  const rows = (boardEmbedOf(replies[0], 0).description ?? "").split("\n");
+  assert.equal(rows[1], `🥇 <@&${FG_ROLE_ID}> - **1,510** msgs · **0h**`);
+  assert.equal(rows[2], `🥈 <@&${roleB}> - **0** msgs · **1.5h**`);
 });
 
-test("/fg top with no activity shows 'No activity yet.' on both boards", async () => {
+test("/fg top with no activity shows 'No activity yet.' on the one board", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
@@ -4976,13 +4967,13 @@ test("/fg top with no activity shows 'No activity yet.' on both boards", async (
   const { interaction, replies } = createInteraction({ action: "top" });
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
   assert.equal(replies.length, 1);
-  assert.equal(boardEmbedOf(replies[0], 0).title, "Daily Message Leaderboard");
+  assert.equal(replies[0].embeds?.length, 1);
+  assert.equal(boardEmbedOf(replies[0], 0).title, "FG Leaderboard");
   assert.equal(boardEmbedOf(replies[0], 0).description, "No activity yet.");
-  assert.equal(boardEmbedOf(replies[0], 1).title, "Daily Voice Leaderboard");
-  assert.equal(boardEmbedOf(replies[0], 1).description, "No activity yet.");
+  assert.equal(boardEmbedOf(replies[0], 0).footer?.text, "Reset in a day");
 });
 
-test("/fg top renders custom rank emotes when set, defaults otherwise", async () => {
+test("/fg top renders the single custom emote list, defaults otherwise", async () => {
   const roleB = "600000000000000099";
   const roleC = "600000000000000098";
   const config = createStore(
@@ -4993,10 +4984,8 @@ test("/fg top renders custom rank emotes when set, defaults otherwise", async ()
         [roleC]: fgRoleAccess(),
       },
       fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID, [roleB]: MEMBER_ID, [roleC]: MEMBER_ID },
-      // Messages: custom 1st + 2nd, blank 3rd = default. Voice: no
-      // custom emotes at all — the two lists are independent.
-      boardEmotesMessages: ["<:gold:111111111111111111>", "🔥", ""],
-      boardEmotesVoice: [],
+      // One list for the one board: custom 1st + 2nd, blank 3rd = default.
+      boardEmotes: ["<:gold:111111111111111111>", "🔥", ""],
     }),
   );
   const { guild } = createGuild({
@@ -5019,20 +5008,16 @@ test("/fg top renders custom rank emotes when set, defaults otherwise", async ()
   activity.creditVc(GUILD_ID, roleC, MEMBER_ID, NOON_TODAY, NOON_TODAY + 600_000, BOARD_VC_CHANNEL_ID);
   const { interaction, replies } = createInteraction({ action: "top" });
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
-  const messageRows = (boardEmbedOf(replies[0], 0).description ?? "").split("\n");
-  assert.equal(messageRows[1], `<:gold:111111111111111111> <@&${FG_ROLE_ID}> - **3** messages`);
-  assert.equal(messageRows[2], `🔥 <@&${roleB}> - **2** messages`);
-  assert.equal(messageRows[3], `🥉 <@&${roleC}> - **1** messages`);
-  const voiceRows = (boardEmbedOf(replies[0], 1).description ?? "").split("\n");
-  assert.equal(voiceRows[1], `🥇 <@&${FG_ROLE_ID}> - **0.5** hours`);
-  assert.equal(voiceRows[2], `🥈 <@&${roleB}> - **0.3** hours`);
-  assert.equal(voiceRows[3], `🥉 <@&${roleC}> - **0.2** hours`);
+  const rows = (boardEmbedOf(replies[0], 0).description ?? "").split("\n");
+  assert.equal(rows[1], `<:gold:111111111111111111> <@&${FG_ROLE_ID}> - **3** msgs · **0.5h**`);
+  assert.equal(rows[2], `🔥 <@&${roleB}> - **2** msgs · **0.3h**`);
+  assert.equal(rows[3], `🥉 <@&${roleC}> - **1** msg · **0.2h**`);
 });
 
 // /fg board setup / off (slash)
 // ---------------------------------------------------------------------------
 
-test("/fg board setup posts both boards, stores their ids, and confirms", async () => {
+test("/fg board setup posts one board, stores its id, and confirms", async () => {
   const { channel, posted } = makePostableChannel(BOARD_CHANNEL_ID, "leaderboards");
   const config = createStore(
     makeSettings({
@@ -5053,17 +5038,16 @@ test("/fg board setup posts both boards, stores their ids, and confirms", async 
   });
   await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
   assert.equal(defers.length, 1);
-  assert.equal(posted.length, 2);
+  assert.equal(posted.length, 1);
   assert.equal(editReplies.length, 1);
-  assert.match(replyTextOf(editReplies[0]), new RegExp(`leaderboards posted in <#${BOARD_CHANNEL_ID}>`));
+  assert.match(replyTextOf(editReplies[0]), new RegExp(`leaderboard posted in <#${BOARD_CHANNEL_ID}>`));
+  assert.match(replyTextOf(editReplies[0]), /30 seconds/);
   const settings = config.getSettings();
   assert.equal(settings.fgBoardEnabled, true);
   assert.equal(settings.fgBoardChannelId, BOARD_CHANNEL_ID);
-  assert.equal(settings.fgBoardMessageIds.message, posted[0].id);
-  assert.equal(settings.fgBoardMessageIds.voice, posted[1].id);
-  // The posted messages are the daily boards, in order.
-  assert.equal((posted[0].embeds as EmbedBuilder[])[0].toJSON().title, "Daily Message Leaderboard");
-  assert.equal((posted[1].embeds as EmbedBuilder[])[0].toJSON().title, "Daily Voice Leaderboard");
+  assert.equal(settings.fgBoardMessageId, posted[0].id);
+  // The posted message is the daily board.
+  assert.equal((posted[0].embeds as EmbedBuilder[])[0].toJSON().title, "FG Leaderboard");
 });
 
 test("/fg board setup with no channel posts in the current channel", async () => {
@@ -5080,12 +5064,12 @@ test("/fg board setup with no channel posts in the current channel", async () =>
     channelId: BOARD_CHANNEL_ID,
   });
   await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
-  assert.equal(posted.length, 2);
+  assert.equal(posted.length, 1);
   assert.equal(config.getSettings().fgBoardChannelId, BOARD_CHANNEL_ID);
-  assert.match(replyTextOf(editReplies[0]), /leaderboards posted/);
+  assert.match(replyTextOf(editReplies[0]), /leaderboard posted/);
 });
 
-test("/fg board setup in another channel moves the boards", async () => {
+test("/fg board setup in another channel moves the board", async () => {
   const first = makePostableChannel(BOARD_CHANNEL_ID, "leaderboards");
   const second = makePostableChannel(BOARD_CHANNEL_B_ID, "boards-2");
   const config = createStore(makeSettings());
@@ -5101,7 +5085,7 @@ test("/fg board setup in another channel moves the boards", async () => {
     channels: { channel: BOARD_CHANNEL_ID },
   });
   await handleFgCommand(withGuild(guild, setupA.interaction), config.store, activity);
-  assert.equal(first.posted.length, 2);
+  assert.equal(first.posted.length, 1);
   const setupB = createInteraction({
     group: "board",
     action: "setup",
@@ -5109,19 +5093,19 @@ test("/fg board setup in another channel moves the boards", async () => {
     channels: { channel: BOARD_CHANNEL_B_ID },
   });
   await handleFgCommand(withGuild(guild, setupB.interaction), config.store, activity);
-  assert.equal(second.posted.length, 2);
+  assert.equal(second.posted.length, 1);
   assert.equal(first.posted.every((message) => message.deleted), true);
   assert.equal(config.getSettings().fgBoardChannelId, BOARD_CHANNEL_B_ID);
-  assert.equal(config.getSettings().fgBoardMessageIds.message, second.posted[0].id);
+  assert.equal(config.getSettings().fgBoardMessageId, second.posted[0].id);
 });
 
-test("/fg board off stops the refresh and leaves the posted boards in place", async () => {
+test("/fg board off stops the refresh and leaves the posted board in place", async () => {
   const { channel, posted } = makePostableChannel(BOARD_CHANNEL_ID, "leaderboards");
   const config = createStore(
     makeSettings({
       fgBoardEnabled: true,
       fgBoardChannelId: BOARD_CHANNEL_ID,
-      fgBoardMessageIds: { message: "900000000000000001", voice: "900000000000000002" },
+      fgBoardMessageId: "900000000000000001",
     }),
   );
   const { guild } = createGuild({
@@ -5136,7 +5120,7 @@ test("/fg board off stops the refresh and leaves the posted boards in place", as
   await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
   assert.equal(config.getSettings().fgBoardEnabled, false);
   assert.equal(posted.length, 0);
-  assert.match(replyTextOf(editReplies[0]), /leaderboards are off.*left in place/);
+  assert.match(replyTextOf(editReplies[0]), /leaderboard is off.*left in place/);
 });
 
 test("/fg board setup by a non-admin is silently ignored", async () => {
@@ -5185,7 +5169,7 @@ function makeModalSubmit(
 test("/fg board emotes opens the modal, prefilled with the current emotes", async () => {
   const config = createStore(
     makeSettings({
-      boardEmotesMessages: ["<:gold:111111111111111111>", "🔥"],
+      boardEmotes: ["<:gold:111111111111111111>", "🔥"],
     }),
   );
   const { guild } = createGuild({ memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] } });
@@ -5209,30 +5193,14 @@ test("/fg board emotes opens the modal, prefilled with the current emotes", asyn
       }>;
     }>;
   };
-  assert.equal(modal.custom_id, "fg-board-emotes:messages");
-  assert.equal(modal.title, "Message Leaderboard Emotes");
+  assert.equal(modal.custom_id, "fg-board-emotes");
+  assert.equal(modal.title, "FG Leaderboard Emotes");
   const input = modal.components[0].components[0];
   assert.equal(input.custom_id, "fg-board-emotes-input");
   assert.equal(input.value, "<:gold:111111111111111111>\n🔥");
   assert.match(input.placeholder, /One emoji per line/);
   assert.match(input.placeholder, /server Wild is in/);
   assert.equal(input.required, false);
-});
-
-test("/fg board emotes voice opens the voice modal", async () => {
-  const config = createStore(makeSettings());
-  const { guild } = createGuild({ memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] } });
-  const { interaction, shownModals } = createInteraction({
-    group: "board",
-    action: "emotes",
-    isAdmin: true,
-    strings: { type: "voice" },
-  });
-  await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
-  assert.equal(shownModals.length, 1);
-  const modal = shownModals[0].toJSON() as { custom_id: string; title: string };
-  assert.equal(modal.custom_id, "fg-board-emotes:voice");
-  assert.equal(modal.title, "Voice Leaderboard Emotes");
 });
 
 test("/fg board emotes by a non-admin is silently ignored", async () => {
@@ -5264,11 +5232,11 @@ test("board emotes submit saves 10 lines, custom and Unicode mixed", async () =>
     "🚀",
     "🎉",
   ].join("\n");
-  const { interaction, replies } = makeModalSubmit("fg-board-emotes:messages", value, guild);
+  const { interaction, replies } = makeModalSubmit("fg-board-emotes", value, guild);
   await handleBoardEmotesSubmit(interaction, config.store);
   assert.equal(replies.length, 1);
-  assert.match(replyTextOf(replies[0]), /Message leaderboard emotes saved/);
-  assert.deepEqual(config.getSettings().boardEmotesMessages, [
+  assert.match(replyTextOf(replies[0]), /Leaderboard emotes saved/);
+  assert.deepEqual(config.getSettings().boardEmotes, [
     "<:one:111111111111111111>",
     "<a:two:222222222222222222>",
     "🔥",
@@ -5280,83 +5248,90 @@ test("board emotes submit saves 10 lines, custom and Unicode mixed", async () =>
     "🚀",
     "🎉",
   ]);
-  assert.deepEqual(config.getSettings().boardEmotesVoice, []);
 });
 
 test("board emotes submit with fewer lines saves just those; empty resets", async () => {
   const config = createStore(
     makeSettings({
-      boardEmotesMessages: ["<:old:111111111111111111>", "🔥"],
+      boardEmotes: ["<:old:111111111111111111>", "🔥"],
     }),
   );
   const { guild } = createGuild({});
-  const short = makeModalSubmit("fg-board-emotes:messages", "⭐\n", guild);
+  const short = makeModalSubmit("fg-board-emotes", "⭐\n", guild);
   await handleBoardEmotesSubmit(short.interaction, config.store);
-  assert.deepEqual(config.getSettings().boardEmotesMessages, ["⭐"]);
-  const reset = makeModalSubmit("fg-board-emotes:messages", "", guild);
+  assert.deepEqual(config.getSettings().boardEmotes, ["⭐"]);
+  const reset = makeModalSubmit("fg-board-emotes", "", guild);
   await handleBoardEmotesSubmit(reset.interaction, config.store);
-  assert.deepEqual(config.getSettings().boardEmotesMessages, []);
+  assert.deepEqual(config.getSettings().boardEmotes, []);
   assert.match(replyTextOf(reset.replies[0]), /reset to the defaults/);
 });
 
 test("board emotes submit with a bad line names the line and saves nothing", async () => {
   const config = createStore(
     makeSettings({
-      boardEmotesMessages: ["<:old:111111111111111111>"],
+      boardEmotes: ["<:old:111111111111111111>"],
     }),
   );
   const { guild } = createGuild({});
   const before = config.getSaveCount();
-  const bad = makeModalSubmit("fg-board-emotes:voice", "🔥\nhello\n⭐", guild);
+  const bad = makeModalSubmit("fg-board-emotes", "🔥\nhello\n⭐", guild);
   await handleBoardEmotesSubmit(bad.interaction, config.store);
   assert.match(replyTextOf(bad.replies[0]), /Line 2 isn't a single emoji/);
   assert.match(replyTextOf(bad.replies[0]), /nothing was saved/);
   assert.equal(config.getSaveCount(), before);
-  assert.deepEqual(config.getSettings().boardEmotesVoice, []);
-  assert.deepEqual(config.getSettings().boardEmotesMessages, ["<:old:111111111111111111>"]);
+  assert.deepEqual(config.getSettings().boardEmotes, ["<:old:111111111111111111>"]);
 });
 
 test("board emotes submit with 11 lines is rejected at line 11", async () => {
   const config = createStore(makeSettings());
   const { guild } = createGuild({});
   const value = Array.from({ length: 11 }, () => "🔥").join("\n");
-  const { interaction, replies } = makeModalSubmit("fg-board-emotes:messages", value, guild);
+  const { interaction, replies } = makeModalSubmit("fg-board-emotes", value, guild);
   await handleBoardEmotesSubmit(interaction, config.store);
   assert.match(replyTextOf(replies[0]), /Line 11 isn't a single emoji/);
-  assert.deepEqual(config.getSettings().boardEmotesMessages, []);
+  assert.deepEqual(config.getSettings().boardEmotes, []);
 });
 
-test("board emotes submit lists are independent per type", async () => {
+test("board emotes submit replaces the single list", async () => {
   const config = createStore(
     makeSettings({
-      boardEmotesVoice: ["🔊"],
+      boardEmotes: ["🔊"],
     }),
   );
   const { guild } = createGuild({});
-  const { interaction } = makeModalSubmit("fg-board-emotes:messages", "⭐", guild);
+  const { interaction } = makeModalSubmit("fg-board-emotes", "⭐", guild);
   await handleBoardEmotesSubmit(interaction, config.store);
-  assert.deepEqual(config.getSettings().boardEmotesMessages, ["⭐"]);
-  assert.deepEqual(config.getSettings().boardEmotesVoice, ["🔊"]);
+  assert.deepEqual(config.getSettings().boardEmotes, ["⭐"]);
 });
 
-test("/fg me shows your own Statbot-style board with 1d/7d/14d ranges and your ranks", async () => {
-  const config = createStore(
-    makeSettings({
-      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
-      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
-    }),
-  );
-  const { guild, getMember } = createGuild({
-    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
-    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
-    channels: [
-      { id: BOARD_TEXT_CHANNEL_ID, name: "general" },
-      { id: BOARD_VC_CHANNEL_ID, name: "lounge" },
-    ],
-  });
-  getMember(MEMBER_ID);
-  const activity = new ActivityStore(null);
-  const now = NOON_TODAY;
+// /fg me: small paged card, one page per window
+// ---------------------------------------------------------------------------
+
+/** Button labels + disabled flags of a reply's first action row. */
+function replyButtonsOf(reply: Reply): Array<{
+  label?: string;
+  disabled?: boolean;
+  customId?: string;
+}> {
+  const row = reply.components?.[0]?.toJSON() as
+    | { components?: Array<{ label?: string; disabled?: boolean; custom_id?: string }> }
+    | undefined;
+  return (row?.components ?? []).map((button) => ({
+    label: button.label,
+    disabled: button.disabled,
+    customId: button.custom_id,
+  }));
+}
+
+/** Field names of a reply's first embed, in order. */
+function replyFieldNamesOf(reply: Reply): string[] {
+  return embedFieldsOf(reply).map((field) => field.name);
+}
+
+function seedMeActivity(
+  activity: ActivityStore,
+  now: number,
+): void {
   const seedMessages = (daysAgo: number, count: number) => {
     for (let i = 0; i < count; i++) {
       activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - daysAgo * DAY_MS, `me-${daysAgo}-${i}`, BOARD_TEXT_CHANNEL_ID);
@@ -5369,36 +5344,9 @@ test("/fg me shows your own Statbot-style board with 1d/7d/14d ranges and your r
   activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, now + 120_000, BOARD_VC_CHANNEL_ID);
   activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - 3 * DAY_MS, now - 3 * DAY_MS + 3_600_000, BOARD_VC_CHANNEL_ID);
   activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - 20 * DAY_MS, now - 20 * DAY_MS + 7_200_000, BOARD_VC_CHANNEL_ID);
+}
 
-  const { interaction, replies } = createInteraction({ action: "me" });
-  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
-
-  assert.equal(replies.length, 1);
-  assert.equal(replies[0].ephemeral, true);
-  // The board is titled with the FG role; the author line is the member.
-  assert.equal(embedTitleOf(replies[0]), "My FG");
-  assert.equal(embedAuthorOf(replies[0]), "Alex");
-  assert.match(embedThumbnailOf(replies[0]), /222222222222222222/);
-  assert.equal(embedFooterOf(replies[0]), "Server Lookback: Last 14 days");
-  const fields = embedFieldsOf(replies[0]);
-  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
-  assert.equal(value("Created On"), "October 7, 2020");
-  assert.equal(value("Joined On"), "November 19, 2026");
-  assert.equal(value("Server Ranks"), "Message #1\nVoice #1");
-  assert.equal(value("Rank in crew"), "#1 of 1");
-  assert.equal(value("Messages"), "1d 2 messages\n7d 5 messages\n14d 5 messages");
-  assert.equal(value("Voice Activity"), "1d 0.03 hours\n7d 1.03 hours\n14d 1.03 hours");
-  assert.equal(
-    value("Top Channels"),
-    `<#${BOARD_TEXT_CHANNEL_ID}> — 5 messages\nlounge — 1.03 hours`,
-  );
-  // Messages sparkline: 3 messages 5 days ago, 2 today.
-  // Voice sparkline: 1 hour 3 days ago, 2 minutes today.
-  assert.equal(value("Charts"), "Messages\n▁▁▁▁▁▁▁▁█▁▁▁▁▆\nVoice\n▁▁▁▁▁▁▁▁▁▁█▁▁▁");
-  assert.doesNotMatch(JSON.stringify(fields), /<@/);
-});
-
-test("/fg me formats big counts Statbot-style and hours to two decimals", async () => {
+test("/fg me opens on the 1d page with the role, avatar, and window footer", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
@@ -5415,30 +5363,42 @@ test("/fg me formats big counts Statbot-style and hours to two decimals", async 
   });
   getMember(MEMBER_ID);
   const activity = new ActivityStore(null);
-  const now = NOON_TODAY;
-  for (let i = 0; i < 1510; i++) {
-    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `me-k-${i}`, BOARD_TEXT_CHANNEL_ID);
-  }
-  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, now + 21_780_000, BOARD_VC_CHANNEL_ID);
+  seedMeActivity(activity, NOON_TODAY);
+
   const { interaction, replies } = createInteraction({ action: "me" });
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].ephemeral, true);
+  // The card is titled with the FG role; the author line is the member.
+  assert.equal(embedTitleOf(replies[0]), "My FG");
+  assert.equal(embedAuthorOf(replies[0]), "Alex");
+  assert.match(embedThumbnailOf(replies[0]), /222222222222222222/);
+  assert.equal(embedFooterOf(replies[0]), "1d — Page 1/3");
+  // Exactly four fields, and nothing else: no Created/Joined, no
+  // Top Channels, no Charts, no lookback footer.
+  assert.deepEqual(replyFieldNamesOf(replies[0]), [
+    "Messages",
+    "Voice Activity",
+    "Server Ranks",
+    "Rank in crew",
+  ]);
+  assert.doesNotMatch(JSON.stringify(replies[0]), /Created On|Joined On|Top Channels|Charts|Server Lookback|▁|▂/);
+  assert.doesNotMatch(JSON.stringify(embedFieldsOf(replies[0])), /<#|<@/);
   const fields = embedFieldsOf(replies[0]);
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
-  assert.equal(
-    value("Messages"),
-    "1d 1.51k messages\n7d 1.51k messages\n14d 1.51k messages",
-  );
-  assert.equal(
-    value("Voice Activity"),
-    "1d 6.05 hours\n7d 6.05 hours\n14d 6.05 hours",
-  );
-  assert.equal(
-    value("Top Channels"),
-    `<#${BOARD_TEXT_CHANNEL_ID}> — 1.51k messages\nlounge — 6.05 hours`,
+  assert.equal(value("Messages"), "2 messages");
+  assert.equal(value("Voice Activity"), "0h");
+  assert.equal(value("Server Ranks"), "Message #1\nVoice #1");
+  assert.equal(value("Rank in crew"), "#1 of 1");
+  // Page 1 has only Next.
+  assert.deepEqual(
+    replyButtonsOf(replies[0]).map((button) => button.label),
+    ["Next"],
   );
 });
 
-test("/fg me omits Created On and Joined On when the dates are unavailable", async () => {
+test("/fg me pages flip with Prev/Next and show each window's numbers", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
@@ -5448,20 +5408,148 @@ test("/fg me omits Created On and Joined On when the dates are unavailable", asy
   const { guild, getMember } = createGuild({
     roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
     memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
-    memberDates: { [MEMBER_ID]: { createdAt: null, joinedAt: null } },
   });
   getMember(MEMBER_ID);
   const activity = new ActivityStore(null);
+  seedMeActivity(activity, NOON_TODAY);
+
+  const { interaction, replies, collector } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const fieldsOf = (reply: Reply) => {
+    const fields = embedFieldsOf(reply);
+    return (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  };
+
+  const next = makeButton(`fg-me:${MEMBER_ID}:next`, MEMBER_ID);
+  await collector.fireCollect(next);
+  assert.equal(next.updates.length, 1);
+  assert.equal(embedFooterOf(next.updates[0]), "7d — Page 2/3");
+  assert.equal(fieldsOf(next.updates[0])("Messages"), "5 messages");
+  assert.equal(fieldsOf(next.updates[0])("Voice Activity"), "1h");
+  assert.equal(fieldsOf(next.updates[0])("Server Ranks"), "Message #1\nVoice #1");
+  assert.deepEqual(
+    replyButtonsOf(next.updates[0]).map((button) => button.label),
+    ["Prev", "Next"],
+  );
+
+  const nextAgain = makeButton(`fg-me:${MEMBER_ID}:next`, MEMBER_ID);
+  await collector.fireCollect(nextAgain);
+  assert.equal(embedFooterOf(nextAgain.updates[0]), "14d — Page 3/3");
+  assert.equal(fieldsOf(nextAgain.updates[0])("Messages"), "5 messages");
+  assert.equal(fieldsOf(nextAgain.updates[0])("Voice Activity"), "1h");
+  assert.deepEqual(
+    replyButtonsOf(nextAgain.updates[0]).map((button) => button.label),
+    ["Prev"],
+  );
+
+  const prev = makeButton(`fg-me:${MEMBER_ID}:prev`, MEMBER_ID);
+  await collector.fireCollect(prev);
+  assert.equal(embedFooterOf(prev.updates[0]), "7d — Page 2/3");
+  assert.equal(fieldsOf(prev.updates[0])("Messages"), "5 messages");
+});
+
+test("/fg me pager rejects another user's button press", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  const { interaction, collector } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+
+  const stranger = makeButton(`fg-me:${MEMBER_ID}:next`, OTHER_ID);
+  await collector.fireCollect(stranger);
+  assert.equal(stranger.updates.length, 0);
+  assert.equal(stranger.replies.length, 1);
+  assert.match(replyTextOf(stranger.replies[0]), /isn't for you/);
+});
+
+test("/fg me pager timeout disables the buttons and leaves the last page visible", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  seedMeActivity(activity, NOON_TODAY);
+
+  const { interaction, collector, offerEdits } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const next = makeButton(`fg-me:${MEMBER_ID}:next`, MEMBER_ID);
+  await collector.fireCollect(next);
+  assert.equal(embedFooterOf(next.updates[0]), "7d — Page 2/3");
+  await collector.fireEnd("time");
+  assert.equal(offerEdits.length, 1);
+  // The timeout edit only disables the buttons — the last page's
+  // embed is untouched, so the page stays visible.
+  assert.equal(offerEdits[0].embeds, undefined);
+  const buttons = replyButtonsOf(offerEdits[0]);
+  assert.deepEqual(
+    buttons.map((button) => button.label),
+    ["Prev", "Next"],
+  );
+  assert.ok(buttons.every((button) => button.disabled === true));
+});
+
+test("/fg me formats big counts with commas and hours compact", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  for (let i = 0; i < 1510; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `me-k-${i}`, BOARD_TEXT_CHANNEL_ID);
+  }
+  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, now + 21_600_000, BOARD_VC_CHANNEL_ID);
   const { interaction, replies } = createInteraction({ action: "me" });
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
   const fields = embedFieldsOf(replies[0]);
-  assert.equal(fields.find((field) => field.name === "Created On"), undefined);
-  assert.equal(fields.find((field) => field.name === "Joined On"), undefined);
-  // The board still shows everything else.
-  assert.equal(
-    fields.find((field) => field.name === "Messages")?.value,
-    "1d 0 messages\n7d 0 messages\n14d 0 messages",
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  assert.equal(value("Messages"), "1,510 messages");
+  assert.equal(value("Voice Activity"), "6h");
+});
+
+test("/fg me says '1 message' for a single message", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
   );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, "me-one-1", BOARD_TEXT_CHANNEL_ID);
+  const { interaction, replies } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const fields = embedFieldsOf(replies[0]);
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  assert.equal(value("Messages"), "1 message");
+  assert.equal(value("Voice Activity"), "0h");
 });
 
 test("/fg me @user shows that person's board, ranked against everyone", async () => {
@@ -5491,16 +5579,14 @@ test("/fg me @user shows that person's board, ranked against everyone", async ()
 
   assert.equal(embedTitleOf(replies[0]), "My FG");
   assert.equal(embedAuthorOf(replies[0]), "Sam");
-  assert.equal(embedFooterOf(replies[0]), "Server Lookback: Last 14 days");
+  assert.equal(embedFooterOf(replies[0]), "1d — Page 1/3");
   const fields = embedFieldsOf(replies[0]);
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
   assert.equal(value("Server Ranks"), "Message #2\nVoice —");
   assert.equal(value("Rank in crew"), "#2 of 2");
-  assert.equal(value("Messages"), "1d 3 messages\n7d 3 messages\n14d 3 messages");
-  assert.equal(value("Voice Activity"), "1d 0.00 hours\n7d 0.00 hours\n14d 0.00 hours");
-  assert.equal(value("Top Channels"), `<#${BOARD_TEXT_CHANNEL_ID}> — 3 messages`);
-  assert.equal(value("Charts"), "Messages\n▁▁▁▁▁▁▁▁▁▁▁▁▁█\nVoice\n▁▁▁▁▁▁▁▁▁▁▁▁▁▁");
-  assert.doesNotMatch(JSON.stringify(fields), /<@/);
+  assert.equal(value("Messages"), "3 messages");
+  assert.equal(value("Voice Activity"), "0h");
+  assert.doesNotMatch(JSON.stringify(fields), /<#|<@/);
 });
 
 test("/fg me errors plainly when the person holds no FG role", async () => {
@@ -5535,12 +5621,16 @@ test("/fg me with no activity shows zeros and no rank yet", async () => {
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
   const fields = embedFieldsOf(replies[0]);
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  assert.deepEqual(replyFieldNamesOf(replies[0]), [
+    "Messages",
+    "Voice Activity",
+    "Server Ranks",
+    "Rank in crew",
+  ]);
   assert.equal(value("Server Ranks"), "Message —\nVoice —");
   assert.equal(value("Rank in crew"), "Not ranked yet");
-  assert.equal(value("Messages"), "1d 0 messages\n7d 0 messages\n14d 0 messages");
-  assert.equal(value("Voice Activity"), "1d 0.00 hours\n7d 0.00 hours\n14d 0.00 hours");
-  assert.equal(value("Top Channels"), "No activity yet.");
-  assert.equal(value("Charts"), "Messages\n▁▁▁▁▁▁▁▁▁▁▁▁▁▁\nVoice\n▁▁▁▁▁▁▁▁▁▁▁▁▁▁");
+  assert.equal(value("Messages"), "0 messages");
+  assert.equal(value("Voice Activity"), "0h");
 });
 
 // ---------------------------------------------------------------------------
@@ -5980,7 +6070,7 @@ test("/fg me shows the owned FG role when the member holds two", async () => {
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
   // The board is for the owned role ("Other FG"), not the first held.
   assert.equal(embedTitleOf(replies[0]), "Other FG");
-  assert.equal(value("Messages"), "1d 3 messages\n7d 3 messages\n14d 3 messages");
+  assert.equal(value("Messages"), "3 messages");
   assert.equal(value("Rank in crew"), "#1 of 1");
 });
 
@@ -6007,5 +6097,6 @@ test("/fg me shows the lowest held FG role when the member owns none", async () 
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
   // FG_ROLE_ID ("555...") is lower than SECOND_FG_ROLE_ID ("777...").
   assert.equal(embedTitleOf(replies[0]), "My FG");
-  assert.equal(value("Messages"), "1d 2 messages\n7d 2 messages\n14d 2 messages");
+  assert.equal(value("Messages"), "2 messages");
 });
+

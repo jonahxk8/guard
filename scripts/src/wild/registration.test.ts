@@ -218,10 +218,11 @@ test("slash registration has the expected options", () => {
   // /fg drop and /fg members take no arguments.
   assert.deepEqual(optionNames(fgCommand, "drop"), []);
   assert.deepEqual(optionNames(fgCommand, "members"), []);
-  // /fg top takes optional type + timeframe (both default when
-  // omitted); /fg me takes an optional @member (no argument means
-  // your own card).
-  assert.deepEqual(optionNames(fgCommand, "top"), ["type", "timeframe"]);
+  // /fg top takes an optional timeframe only (daily by default) —
+  // the old `type` option is gone: the board is one combined
+  // leaderboard now. /fg me takes an optional @member (no argument
+  // means your own card).
+  assert.deepEqual(optionNames(fgCommand, "top"), ["timeframe"]);
   assert.deepEqual(optionNames(fgCommand, "me"), ["member"]);
   // /fg auth add/remove take only @member: the bot works out which FG
   // role from the caller, like /fg share. /fg auth list takes an
@@ -236,8 +237,8 @@ test("slash registration has the expected options", () => {
   assert.deepEqual(groupOptionNames(fgCommand, "vc", "off"), []);
   // /fg board setup takes an optional channel (none means this
   // channel); /fg board off takes no arguments; /fg board emotes
-  // takes an optional type (none means messages).
+  // takes no arguments (one list for the one board).
   assert.deepEqual(groupOptionNames(fgCommand, "board", "setup"), ["channel"]);
   assert.deepEqual(groupOptionNames(fgCommand, "board", "off"), []);
-  assert.deepEqual(groupOptionNames(fgCommand, "board", "emotes"), ["type"]);
+  assert.deepEqual(groupOptionNames(fgCommand, "board", "emotes"), []);
 });

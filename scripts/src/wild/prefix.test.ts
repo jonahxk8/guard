@@ -34,9 +34,8 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcLastRotationMs: null,
     fgBoardEnabled: false,
     fgBoardChannelId: null,
-    fgBoardMessageIds: { message: null, voice: null },
-    boardEmotesMessages: [],
-    boardEmotesVoice: [],
+    fgBoardMessageId: null,
+    boardEmotes: [],
     fgMains: {},
     ...partial,
   };
@@ -1366,7 +1365,7 @@ test(",help for a Manage Server member shows what everyone sees, with prefix syn
     value: string;
   }[];
   assert.equal(fgFields.length, 2);
-  assert.equal(fgFields[0].name, "`,fg top [messages|voice|daily|weekly|monthly]`");
+  assert.equal(fgFields[0].name, "`,fg top [daily|weekly|monthly]`");
   assert.equal(fgFields[1].name, "`,fg me [@user]`");
   const fgText = fgFields
     .map((field) => `${field.name}\n${field.value}`)
@@ -1533,7 +1532,7 @@ test("a help pager does not auto-delete", async (t) => {
   }
 });
 
-test(",fg top shows the Bleed-style boards from the prefix form", async () => {
+test(",fg top shows the one combined board from the prefix form", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: {
@@ -1559,27 +1558,21 @@ test(",fg top shows the Bleed-style boards from the prefix form", async () => {
   });
   assert.equal(await handlePrefixMessage(message, config.store, activity), true);
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].embeds?.length, 2);
-  const messageBoard = sent[0].embeds?.[0]?.toJSON() as {
+  assert.equal(sent[0].embeds?.length, 1);
+  const board = sent[0].embeds?.[0]?.toJSON() as {
     title?: string;
     description?: string;
     footer?: { text?: string };
   };
-  assert.equal(messageBoard.title, "Daily Message Leaderboard");
-  assert.match(messageBoard.footer?.text ?? "", /^Reset <t:\d+:R>$/);
+  assert.equal(board.title, "FG Leaderboard");
+  assert.equal(board.footer?.text, "Reset in a day");
   assert.equal(
-    messageBoard.description,
-    `${"─".repeat(24)}\n🥇 <@&${FG_ROLE_ID}> - **5** messages`,
+    board.description,
+    `${"─".repeat(24)}\n🥇 <@&${FG_ROLE_ID}> - **5** msgs · **0h**`,
   );
-  const voiceBoard = sent[0].embeds?.[1]?.toJSON() as {
-    title?: string;
-    description?: string;
-  };
-  assert.equal(voiceBoard.title, "Daily Voice Leaderboard");
-  assert.equal(voiceBoard.description, "No activity yet.");
 });
 
-test(",fg top voice shows only the voice board from the prefix form", async () => {
+test(",fg top voice is a usage error now — the type words are gone", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: {
@@ -1600,11 +1593,9 @@ test(",fg top voice shows only the voice board from the prefix form", async () =
     memberRoleIds: { [USER_ID]: [FG_ROLE_ID] },
   });
   assert.equal(await handlePrefixMessage(message, config.store, activity), true);
-  assert.equal(sent[0].embeds?.length, 1);
-  assert.equal(
-    sent[0].embeds?.[0]?.toJSON().title,
-    "Daily Voice Leaderboard",
-  );
+  assert.equal(sent.length, 1);
+  const error = sent[0].embeds?.[0]?.toJSON() as { description?: string };
+  assert.match(error.description ?? "", /Use ,help fg to see FG commands/);
 });
 
 test(",fg me shows your own board from the prefix form", async () => {
@@ -1638,14 +1629,14 @@ test(",fg me shows your own board from the prefix form", async () => {
     author?: { name?: string };
     footer?: { text?: string };
   };
-  // The prefix harness role is named "Role"; its members have no
-  // createdAt/joinedAt, so the board omits both date lines.
+  // The prefix harness role is named "Role"; the paged card has no
+  // Created/Joined lines at all anymore.
   assert.equal(embed.title, "Role");
   assert.equal(embed.author?.name, "Alex");
-  assert.equal(embed.footer?.text, "Server Lookback: Last 14 days");
+  assert.equal(embed.footer?.text, "1d — Page 1/3");
   assert.equal(
     embed.fields?.find((field) => field.name === "Messages")?.value,
-    "1d 3 messages\n7d 3 messages\n14d 3 messages",
+    "3 messages",
   );
   assert.equal(embed.fields?.find((field) => field.name === "Created On"), undefined);
   assert.equal(embed.fields?.find((field) => field.name === "Joined On"), undefined);
@@ -1685,7 +1676,7 @@ test(",fg me @user shows that person's board from the prefix form", async () => 
   assert.equal(embed.author?.name, "Sam");
   assert.equal(
     embed.fields?.find((field) => field.name === "Messages")?.value,
-    "1d 4 messages\n7d 4 messages\n14d 4 messages",
+    "4 messages",
   );
 });
 
@@ -1712,14 +1703,13 @@ test("parsePrefixMessage accepts ,fg top and ,fg me with an optional user", () =
   assert.ok(bad && "error" in bad);
 });
 
-test("parsePrefixMessage maps ,fg top's one word to a type or a timeframe", () => {
+test("parsePrefixMessage maps ,fg top's one word to a timeframe only", () => {
+  // The messages|voice words are gone: the board is one combined
+  // leaderboard, so they are usage errors now.
   const voice = parsePrefixMessage(",fg top voice");
-  assert.ok(voice && !("error" in voice));
-  if (voice && !("error" in voice)) {
-    assert.equal(voice.args.subcommand, "top");
-    assert.equal(voice.args.strings.type, "voice");
-    assert.equal(voice.args.strings.timeframe, undefined);
-  }
+  assert.ok(voice && "error" in voice);
+  const messages = parsePrefixMessage(",fg top messages");
+  assert.ok(messages && "error" in messages);
   const weekly = parsePrefixMessage(",fg top weekly");
   assert.ok(weekly && !("error" in weekly));
   if (weekly && !("error" in weekly)) {
@@ -1729,7 +1719,7 @@ test("parsePrefixMessage maps ,fg top's one word to a type or a timeframe", () =
   }
   const bad = parsePrefixMessage(",fg top bogus");
   assert.ok(bad && "error" in bad);
-  const two = parsePrefixMessage(",fg top voice daily");
+  const two = parsePrefixMessage(",fg top weekly daily");
   assert.ok(two && "error" in two);
 });
 

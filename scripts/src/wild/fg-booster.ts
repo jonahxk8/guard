@@ -25,13 +25,10 @@ import { ConfigStore, GuildSettings } from "./config-store.js";
 import {
   ActivityStore,
   creditedFgRoleId,
-  formatCount,
-  formatHours,
-  formatStatbotDate,
-  formatVcDuration,
+  formatHoursCompact,
+  formatMessageCount,
   rangeDates,
   resolveMainFgRole,
-  sparkline,
   type LeaderboardTimeframe,
 } from "./activity.js";
 import {
@@ -69,11 +66,10 @@ import {
   type FgVcSetupResult,
 } from "./fg-vc.js";
 import {
-  buildLeaderboardEmbeds,
+  buildLeaderboardEmbed,
   disableFgBoards,
   parseBoardEmotes,
   setupFgBoards,
-  type LeaderboardType,
 } from "./fg-board.js";
 
 /**
@@ -113,12 +109,17 @@ import {
  * later with /fg main (or ,main).
  *
  * FG activity leaderboards are Bleed-style, not Statbot: /fg top
- * shows daily / weekly / monthly crew boards (message + voice, top
- * 10, rank badges, reset line), and /fg board setup posts the daily
- * boards in a channel where they refresh every 10 minutes. Admins
- * can set custom rank emotes per board type with /fg board emotes
- * (a modal, slash only — the prefix version just says to use the
- * slash command). /fg me stays the Statbot-style personal card.
+ * shows one combined daily / weekly / monthly crew board ("FG
+ * Leaderboard", top 10 by combined messages + voice score, each
+ * row showing both numbers, rank badges, plain "Reset in a day /
+ * week / month" footer), and /fg board setup posts that one daily
+ * board in a channel where it refreshes every 30 seconds. Admins
+ * can set custom rank emotes with /fg board emotes (one list for
+ * the one board; a modal, slash only — the prefix version just
+ * says to use the slash command). /fg me is a small paged
+ * personal card: one page per 1d / 7d / 14d window, Prev/Next
+ * buttons, no sparklines, no top channels, no Created/Joined
+ * dates.
  *
  * All slash replies are ephemeral embeds (short text in the description
  * of a colorless embed), except /fg list (colorless field embeds, no
@@ -489,32 +490,13 @@ export const fgCommand = new SlashCommandBuilder()
       .addSubcommand((command) =>
         command
           .setName("emotes")
-          .setDescription("Set custom rank emotes for a leaderboard")
-          .addStringOption((option) =>
-            option
-              .setName("type")
-              .setDescription("Leaderboard to set emotes for (default: messages)")
-              .addChoices(
-                { name: "Messages", value: "messages" },
-                { name: "Voice", value: "voice" },
-              ),
-          ),
+          .setDescription("Set custom rank emotes for the leaderboard"),
       ),
   )
   .addSubcommand((command) =>
     command
       .setName("top")
       .setDescription("Top FG crews by messages and voice, Bleed-style")
-      .addStringOption((option) =>
-        option
-          .setName("type")
-          .setDescription("Which board to show (default: both)")
-          .addChoices(
-            { name: "Messages", value: "messages" },
-            { name: "Voice", value: "voice" },
-            { name: "Both", value: "both" },
-          ),
-      )
       .addStringOption((option) =>
         option
           .setName("timeframe")
@@ -2980,20 +2962,23 @@ async function handleShareCommand(
  * (as before); the four top-3 lists are the last 14 days.
  */
 /**
- * /fg top [type] [timeframe] — the FG leaderboards, Bleed-style:
- * two embeds in one reply, "Daily Message Leaderboard" + "Daily
- * Voice Leaderboard" (titles change with the timeframe), top 10 FG
- * crews by messages and by voice in the window, rank badges, bold
- * counts, and a "Reset <t:unix:R>" footer. Daily = today (UTC),
- * weekly = Monday through today, monthly = the 1st through today.
- * Type filters to one board; timeframe picks the window; both
- * default to both boards, daily. Open to everyone, ephemeral.
- * Empty boards say "No activity yet." — there is no error for an
- * empty window. Custom rank emotes (set with /fg board emotes)
- * render verbatim when set for a rank, else the Unicode defaults.
- * The old Statbot board is gone from /fg top: no top-3 lists, no
- * top channels, no sparklines, no "Server Lookback" footer, no
- * all-time top-10. /fg me is untouched — it stays the Statbot card.
+ * /fg top [timeframe] — the FG leaderboard, Bleed-style: one
+ * embed in one reply, "FG Leaderboard", top 10 FG crews by
+ * combined messages + voice score in the window, rank badges,
+ * each row showing both numbers ("**29** msgs · **12.5h**"),
+ * and a plain "Reset in a day / week / month" footer. Daily =
+ * today (UTC), weekly = Monday through today, monthly = the 1st
+ * through today. Timeframe defaults to daily. Open to everyone,
+ * ephemeral. Empty boards say "No activity yet." — there is no
+ * error for an empty window. Custom rank emotes (set with
+ * /fg board emotes) render verbatim when set for a rank, else
+ * the Unicode defaults. The old Statbot board is gone from
+ * /fg top: no top-3 lists, no top channels, no sparklines, no
+ * "Server Lookback" footer, no all-time top-10 — and the old
+ * two-board layout (separate message and voice boards, picked
+ * with a `type` option) is gone too: one board shows both.
+ * The reply does not auto-refresh; run the command again for
+ * fresh numbers.
  */
 async function handleTopCommand(
   interaction: ChatInputCommandInteraction,
@@ -3002,47 +2987,35 @@ async function handleTopCommand(
 ): Promise<void> {
   const guild = interaction.guild!;
   const settings = store.get(guild.id);
-  const type = (interaction.options.getString("type") ?? "both") as
-    | LeaderboardType
-    | "both";
   const timeframe = (interaction.options.getString("timeframe") ??
     "daily") as LeaderboardTimeframe;
-  const embeds = buildLeaderboardEmbeds(
+  const embed = buildLeaderboardEmbed(
     guild,
     activity,
     Object.keys(settings.fgRoles),
     timeframe,
     Date.now(),
-    {
-      message: settings.boardEmotesMessages ?? [],
-      voice: settings.boardEmotesVoice ?? [],
-    },
+    settings.boardEmotes ?? [],
   );
-  const shown =
-    type === "messages"
-      ? [embeds.message]
-      : type === "voice"
-        ? [embeds.voice]
-        : [embeds.message, embeds.voice];
   await interaction.reply({
-    embeds: shown,
+    embeds: [embed],
     ephemeral: true,
     allowedMentions: { parse: [] },
   });
 }
 
-/** Modal custom id for /fg board emotes: "fg-board-emotes:<type>". */
+/** Modal custom id for /fg board emotes: "fg-board-emotes" (one list, no type suffix). */
 const FG_BOARD_EMOTES_MODAL_ID = "fg-board-emotes";
 /** Text-input custom id inside that modal. */
 const FG_BOARD_EMOTES_INPUT_ID = "fg-board-emotes-input";
 
 /**
- * /fg board emotes [type] — opens the custom-rank-emotes modal for
- * one board type (messages by default). One paragraph field,
- * prefilled with the current custom emotes for that type, one per
- * line; placeholder explains one emoji per line, 1st–10th place,
- * blank = default, and that a custom emoji must come from a server
- * Wild is in (otherwise it renders as broken text).
+ * /fg board emotes — opens the custom-rank-emotes modal for the
+ * one leaderboard. One paragraph field, prefilled with the current
+ * custom emotes, one per line; placeholder explains one emoji per
+ * line, 1st–10th place, blank = default, and that a custom emoji
+ * must come from a server Wild is in (otherwise it renders as
+ * broken text).
  *
  * Admin-gated exactly like /fg board setup. The gate runs BEFORE
  * any response: showModal has to be the interaction's first
@@ -3067,20 +3040,11 @@ async function handleBoardEmotesCommand(
     );
     return;
   }
-  const type = (interaction.options.getString("type") ??
-    "messages") as LeaderboardType;
   const settings = store.get(guild.id);
-  const current =
-    type === "messages"
-      ? (settings.boardEmotesMessages ?? [])
-      : (settings.boardEmotesVoice ?? []);
+  const current = settings.boardEmotes ?? [];
   const modal = new ModalBuilder()
-    .setCustomId(`${FG_BOARD_EMOTES_MODAL_ID}:${type}`)
-    .setTitle(
-      type === "messages"
-        ? "Message Leaderboard Emotes"
-        : "Voice Leaderboard Emotes",
-    );
+    .setCustomId(FG_BOARD_EMOTES_MODAL_ID)
+    .setTitle("FG Leaderboard Emotes");
   const input = new TextInputBuilder()
     .setCustomId(FG_BOARD_EMOTES_INPUT_ID)
     .setLabel("Emotes (one per line)")
@@ -3103,11 +3067,10 @@ async function handleBoardEmotesCommand(
  * one emoji (custom `<:name:id>` / `<a:name:id>` or a single
  * Unicode emoji), at most 10 lines — and saves NOTHING when any
  * line is bad: the ephemeral error names the bad line number. An
- * empty field (or all blank lines) resets that type's list to the
+ * empty field (or all blank lines) resets the list to the
  * defaults. Fewer than 10 lines pad the rest with defaults at
- * render time. The two types' lists are independent. On success,
- * an ephemeral confirm naming the type; the boards pick the new
- * emotes up at the next 10-minute refresh.
+ * render time. On success, an ephemeral confirm; the board picks
+ * the new emotes up at the next 30-second refresh.
  */
 export async function handleBoardEmotesSubmit(
   interaction: ModalSubmitInteraction,
@@ -3121,9 +3084,7 @@ export async function handleBoardEmotesSubmit(
     });
     return;
   }
-  const type = interaction.customId.split(":")[1] as LeaderboardType;
-  if (type !== "messages" && type !== "voice") return;
-  const typeName = type === "messages" ? "Message" : "Voice";
+  if (interaction.customId !== FG_BOARD_EMOTES_MODAL_ID) return;
   const value = interaction.fields.getTextInputValue(
     FG_BOARD_EMOTES_INPUT_ID,
   );
@@ -3140,11 +3101,7 @@ export async function handleBoardEmotesSubmit(
     return;
   }
   const settings = store.get(guild.id);
-  if (type === "messages") {
-    settings.boardEmotesMessages = parsed.emotes;
-  } else {
-    settings.boardEmotesVoice = parsed.emotes;
-  }
+  settings.boardEmotes = parsed.emotes;
   try {
     await store.set(guild.id, settings);
   } catch {
@@ -3160,8 +3117,8 @@ export async function handleBoardEmotesSubmit(
     embeds: [
       wildMessageEmbed(
         parsed.emotes.length === 0
-          ? `${typeName} leaderboard emotes reset to the defaults.`
-          : `${typeName} leaderboard emotes saved. They'll show on the boards at the next refresh.`,
+          ? "Leaderboard emotes reset to the defaults."
+          : "Leaderboard emotes saved. They'll show on the board at the next refresh.",
       ),
     ],
     ephemeral: true,
@@ -3170,17 +3127,16 @@ export async function handleBoardEmotesSubmit(
 
 /**
  * /fg board setup [#channel] / /fg board off — the auto-posted
- * leaderboards (Bleed's automation, minimal version: daily only).
- * Admin-gated exactly like /fg base: owner, staff admin role, or
- * literal Manage Server. Unauthorised callers are silently ignored.
- * Setup posts the daily message + voice boards as two public
- * messages in the given channel (or this channel), stores their
- * ids, and turns the 10-minute refresh on; re-running setup in
- * another channel moves the boards. Off stops the refresh and
- * leaves the posted messages in place. Posting can take longer
- * than Discord's 3-second slash window — defer first (slash),
- * reply by edit. The prefix fake has no deferReply, so this is a
- * no-op there.
+ * leaderboard (Bleed's automation, minimal version: daily only,
+ * one message). Admin-gated exactly like /fg base: owner, staff
+ * admin role, or literal Manage Server. Unauthorised callers are
+ * silently ignored. Setup posts the daily board as one public
+ * message in the given channel (or this channel), stores its id,
+ * and turns the 30-second refresh on; re-running setup in another
+ * channel moves the board. Off stops the refresh and leaves the
+ * posted message in place. Posting can take longer than Discord's
+ * 3-second slash window — defer first (slash), reply by edit. The
+ * prefix fake has no deferReply, so this is a no-op there.
  */
 async function handleBoardCommand(
   interaction: ChatInputCommandInteraction,
@@ -3223,7 +3179,7 @@ async function handleBoardCommand(
   if (action === "off") {
     await disableFgBoards(store, guild.id);
     await boardReply(
-      "FG leaderboards are off. The posted boards were left in place.",
+      "FG leaderboard is off. The posted board was left in place.",
       false,
     );
     return;
@@ -3241,7 +3197,7 @@ async function handleBoardCommand(
       return;
     }
     await boardReply(
-      `FG leaderboards posted in <#${result.channelId}> — message and voice boards, refreshing every 10 minutes.`,
+      `FG leaderboard posted in <#${result.channelId}> — refreshing every 30 seconds.`,
       false,
     );
     return;
@@ -3249,75 +3205,112 @@ async function handleBoardCommand(
   await boardReply("Use /help fg to see FG commands.", true);
 }
 
-/** Resolve a channel's name for the boards; null when it is gone. */
-function resolveBoardChannel(
-  guild: Guild,
-  channelId: string,
-): { id: string; name: string } | null {
-  try {
-    const channel = (
-      guild as unknown as {
-        channels?: { cache?: { get?: (id: string) => unknown } };
-      }
-    ).channels?.cache?.get?.(channelId) as
-      | { id?: string; name?: string }
-      | null
-      | undefined;
-    if (!channel || typeof channel.name !== "string") return null;
-    return {
-      id: typeof channel.id === "string" ? channel.id : channelId,
-      name: channel.name,
-    };
-  } catch {
-    return null;
-  }
-}
-
 /**
- * A top text channel line: a real channel mention when the channel
- * still exists, "#<id>" when it is gone. A mention never pings
- * anyone — it just renders as #name.
- */
-function textChannelStatLine(
-  channelId: string,
-  messages: number,
-  guild: Guild,
-): string {
-  const channel = resolveBoardChannel(guild, channelId);
-  const shown = channel ? `<#${channel.id}>` : `#${channelId}`;
-  return `${shown} — ${formatCount(messages)} messages`;
-}
-
-/** A top voice channel line: the plain name, or the id when it is gone. */
-function voiceChannelStatLine(
-  channelId: string,
-  vcSeconds: number,
-  guild: Guild,
-): string {
-  const channel = resolveBoardChannel(guild, channelId);
-  const shown = channel ? channel.name : channelId;
-  return `${shown} — ${formatHours(vcSeconds)}`;
-}
-
-/**
- * /fg me [@user] — the individual activity board (Statbot's `s?me` /
- * `s?u` parallel): author line with the member's avatar, Created On
- * / Joined On, server ranks, 1d/7d/14d messages and voice, top
- * channels, and text sparklines over the last 14 days. No argument
- * = your own board; with @user = that person's board. Messages,
- * voice, ranks, and top channels are per-person across all their FG
+ * /fg me [@user] — a small, sleek personal activity card, three
+ * pages, one per window: page 1 = 1d, page 2 = 7d, page 3 = 14d.
+ * Prev/Next buttons flip pages (help-pager pattern, caller-only
+ * clicks, buttons disable after 5 minutes and leave the last
+ * page visible). Each page shows ONLY that window: Messages,
+ * Voice Activity, Server Ranks for that window, and Rank in crew.
+ * No argument = your own card; with @user = that person's card.
+ * Messages, voice, and ranks are per-person across all their FG
  * roles (one person, one count); the FG role shown and the rank
  * inside the crew stay tied to the crew their activity credits
- * (their main FG role). Plain names, no pings. Open to everyone; a
- * person with no FG role gets the plain error — there is nothing to
- * track for them. The board is a 14-day lookback: the old all-time
- * total and the 30-day window are gone.
+ * (their main FG role). Plain names, no pings. Open to everyone;
+ * a person with no FG role gets the plain error — there is
+ * nothing to track for them.
  *
- * Deliberately not copied from Statbot: the Applications & Emoji
- * box (Wild does not track app or emoji usage), and the drawn
- * Message-vs-Voice chart — Discord embeds cannot draw a chart
- * image, so the Charts field is two text sparklines instead.
+ * Cut from the old Statbot-style card: the sparklines/charts,
+ * Top Channels, Created On / Joined On, and the "Server Lookback"
+ * footer — the page itself says the window ("1d — Page 1/3").
+ * Header stays as it was: author = the member's server display
+ * name, title = their credited FG role name, thumbnail = avatar.
+ * Numbers are minimalist: messages comma-separated with correct
+ * singular/plural ("1 message", "29 messages"), voice as compact
+ * hours ("0h", "2h", "12.5h").
  */
+const FG_ME_PAGE_TIMEOUT_MS = 5 * 60 * 1_000;
+const FG_ME_BUTTON_PREFIX = "fg-me:";
+const FG_ME_WINDOWS = [
+  { days: 1, label: "1d" },
+  { days: 7, label: "7d" },
+  { days: 14, label: "14d" },
+] as const;
+
+/** The Prev/Next row for one /fg me page; disabled once the pager times out. */
+function buildMePageButtons(
+  page: number,
+  ownerId: string,
+  disabled = false,
+): ActionRowBuilder<ButtonBuilder> {
+  const row = new ActionRowBuilder<ButtonBuilder>();
+  if (page > 0) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`${FG_ME_BUTTON_PREFIX}${ownerId}:prev`)
+        .setLabel("Prev")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled),
+    );
+  }
+  if (page < FG_ME_WINDOWS.length - 1) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`${FG_ME_BUTTON_PREFIX}${ownerId}:next`)
+        .setLabel("Next")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled),
+    );
+  }
+  return row;
+}
+
+/** Parse an /fg me pager button: its owner and direction. */
+function parseMePageButton(
+  customId: string,
+): { ownerId: string; direction: "prev" | "next" } | null {
+  if (!customId.startsWith(FG_ME_BUTTON_PREFIX)) return null;
+  const rest = customId.slice(FG_ME_BUTTON_PREFIX.length);
+  const separator = rest.indexOf(":");
+  if (separator <= 0) return null;
+  const direction = rest.slice(separator + 1);
+  if (direction !== "prev" && direction !== "next") return null;
+  return { ownerId: rest.slice(0, separator), direction };
+}
+
+/** One /fg me page: the window's counts, ranks, and crew rank. */
+function buildMePageEmbed(
+  roleName: string,
+  authorName: string,
+  avatarUrl: string | undefined,
+  page: number,
+  stats: { messages: number; vcSeconds: number },
+  serverRanks: {
+    message: { rank: number; of: number } | null;
+    voice: { rank: number; of: number } | null;
+  },
+  crewRank: { rank: number; of: number } | null,
+): EmbedBuilder {
+  const window = FG_ME_WINDOWS[page];
+  const fields: WildField[] = [
+    { name: "Messages", value: formatMessageCount(stats.messages) },
+    { name: "Voice Activity", value: formatHoursCompact(stats.vcSeconds) },
+    {
+      name: "Server Ranks",
+      value: `Message ${serverRanks.message ? `#${serverRanks.message.rank}` : "—"}\nVoice ${serverRanks.voice ? `#${serverRanks.voice.rank}` : "—"}`,
+    },
+    {
+      name: "Rank in crew",
+      value: crewRank ? `#${crewRank.rank} of ${crewRank.of}` : "Not ranked yet",
+    },
+  ];
+  return wildFieldEmbed(roleName, fields, undefined, {
+    authorName,
+    thumbnailUrl: avatarUrl,
+    footerText: `${window.label} — Page ${page + 1}/${FG_ME_WINDOWS.length}`,
+  });
+}
+
 async function handleMeCommand(
   interaction: ChatInputCommandInteraction,
   store: ConfigStore,
@@ -3356,97 +3349,97 @@ async function handleMeCommand(
     ? roleDisplayName(role)
     : `Deleted role \`${roleId}\``;
   const now = Date.now();
-  const dates1 = rangeDates(now, 1);
-  const dates7 = rangeDates(now, 7);
-  const dates14 = rangeDates(now, 14);
-  const day = activity.getUserRangeStatsAllRoles(guild.id, targetId, dates1);
-  const week = activity.getUserRangeStatsAllRoles(guild.id, targetId, dates7);
-  const fortnight = activity.getUserRangeStatsAllRoles(
-    guild.id,
-    targetId,
-    dates14,
-  );
-  const rank = activity.getCrewRank(guild.id, roleId, targetId);
-  const serverRanks = activity.getServerRanks(guild.id, targetId, dates14);
-  const topChannels = activity.getUserTopChannels(guild.id, targetId, dates14);
-  const series = activity.getUserDailySeries(guild.id, targetId, dates14);
-  const createdRaw = (target as { user?: { createdAt?: unknown } }).user
-    ?.createdAt;
-  const createdAt =
-    createdRaw instanceof Date && !Number.isNaN(createdRaw.getTime())
-      ? createdRaw
-      : null;
-  const joinedRaw = (target as { joinedAt?: unknown }).joinedAt;
-  const joinedAt =
-    joinedRaw instanceof Date && !Number.isNaN(joinedRaw.getTime())
-      ? joinedRaw
-      : null;
+  const crewRank = activity.getCrewRank(guild.id, roleId, targetId);
   const avatarUrl =
     typeof target.displayAvatarURL === "function"
       ? target.displayAvatarURL()
       : undefined;
-  const fields: WildField[] = [];
-  // Dates are omitted, never invented, when the data has none.
-  if (createdAt) {
-    fields.push({
-      name: "Created On",
-      value: formatStatbotDate(createdAt),
-      inline: true,
-    });
-  }
-  if (joinedAt) {
-    fields.push({
-      name: "Joined On",
-      value: formatStatbotDate(joinedAt),
-      inline: true,
-    });
-  }
-  fields.push({
-    name: "Server Ranks",
-    value: `Message ${serverRanks.message ? `#${serverRanks.message.rank}` : "—"}\nVoice ${serverRanks.voice ? `#${serverRanks.voice.rank}` : "—"}`,
-  });
-  fields.push({
-    name: "Rank in crew",
-    value: rank ? `#${rank.rank} of ${rank.of}` : "Not ranked yet",
-  });
-  fields.push({
-    name: "Messages",
-    value: `1d ${formatCount(day.messages)} messages\n7d ${formatCount(week.messages)} messages\n14d ${formatCount(fortnight.messages)} messages`,
-  });
-  fields.push({
-    name: "Voice Activity",
-    value: `1d ${formatHours(day.vcSeconds)}\n7d ${formatHours(week.vcSeconds)}\n14d ${formatHours(fortnight.vcSeconds)}`,
-  });
-  const channelLines: string[] = [];
-  if (topChannels.text) {
-    channelLines.push(
-      textChannelStatLine(topChannels.text.channelId, topChannels.text.messages, guild),
+  const authorName = memberDisplayName(target);
+  // All three pages are computed up front, so flipping pages never
+  // re-reads the store mid-pager.
+  const pages = FG_ME_WINDOWS.map((window, page) => {
+    const dates = rangeDates(now, window.days);
+    return buildMePageEmbed(
+      roleName,
+      authorName,
+      avatarUrl,
+      page,
+      activity.getUserRangeStatsAllRoles(guild.id, targetId, dates),
+      activity.getServerRanks(guild.id, targetId, dates),
+      crewRank,
     );
-  }
-  if (topChannels.voice) {
-    channelLines.push(
-      voiceChannelStatLine(topChannels.voice.channelId, topChannels.voice.vcSeconds, guild),
-    );
-  }
-  fields.push({
-    name: "Top Channels",
-    value:
-      channelLines.length > 0 ? channelLines.join("\n") : "No activity yet.",
   });
-  fields.push({
-    name: "Charts",
-    value: `Messages\n${sparkline(series.map((entry) => entry.messages))}\nVoice\n${sparkline(series.map((entry) => entry.vcSeconds))}`,
-  });
+  let currentPage = 0;
   await interaction.reply({
-    embeds: [
-      wildFieldEmbed(roleName, fields, undefined, {
-        authorName: memberDisplayName(target),
-        thumbnailUrl: avatarUrl,
-        footerText: "Server Lookback: Last 14 days",
-      }),
-    ],
+    embeds: [pages[currentPage]],
+    components: [buildMePageButtons(currentPage, interaction.user.id)],
     ephemeral: true,
     allowedMentions: { parse: [] },
+    // Paged card with a live collector: never auto-delete.
+    [WILD_KEEP_REPLY]: true,
+  } as Parameters<ChatInputCommandInteraction["reply"]>[0]);
+
+  // Greed-style navigation: buttons live for 5 minutes, then
+  // disable, leaving the last page visible. Best-effort only —
+  // test doubles and channels without a fetchable reply simply
+  // skip the collector (the first page stays up).
+  let message: Message | null = null;
+  try {
+    const fetched = await interaction.fetchReply();
+    if (
+      fetched &&
+      typeof (fetched as Message).createMessageComponentCollector === "function"
+    ) {
+      message = fetched as Message;
+    }
+  } catch {
+    message = null;
+  }
+  if (!message) return;
+
+  const collector = message.createMessageComponentCollector({
+    componentType: ComponentType.Button,
+    time: FG_ME_PAGE_TIMEOUT_MS,
+  });
+  collector.on("collect", async (button) => {
+    const parsed = parseMePageButton(button.customId);
+    if (!parsed) {
+      await button.deferUpdate().catch(() => undefined);
+      return;
+    }
+    if (button.user.id !== parsed.ownerId) {
+      await button
+        .reply({
+          embeds: [wildMessageEmbed("This board isn't for you.")],
+          ephemeral: true,
+        })
+        .catch(() => undefined);
+      return;
+    }
+    const nextPage =
+      parsed.direction === "next"
+        ? Math.min(currentPage + 1, pages.length - 1)
+        : Math.max(currentPage - 1, 0);
+    if (nextPage === currentPage) {
+      await button.deferUpdate().catch(() => undefined);
+      return;
+    }
+    currentPage = nextPage;
+    await button
+      .update({
+        embeds: [pages[currentPage]],
+        components: [buildMePageButtons(currentPage, parsed.ownerId)],
+        allowedMentions: { parse: [] },
+      })
+      .catch(() => undefined);
+  });
+  collector.on("end", async (_collected, reason) => {
+    if (reason !== "time") return;
+    await message
+      ?.edit({
+        components: [buildMePageButtons(currentPage, interaction.user.id, true)],
+      })
+      .catch(() => undefined);
   });
 }
 

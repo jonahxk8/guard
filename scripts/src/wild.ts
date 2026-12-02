@@ -151,16 +151,16 @@ async function main(): Promise<void> {
     vcTimer.unref?.();
     log("FG voice channels: weekly rotation checks hourly (/fg vc setup).");
 
-    // Auto-posted FG leaderboards (Bleed-style): refresh guilds
-    // whose boards are enabled — once now (for overdue guilds / a
-    // Railway restart) and every 10 minutes after. Channel + message
-    // ids are persisted, so a restart just resumes the refresh.
+    // Auto-posted FG leaderboard (Bleed-style): refresh guilds
+    // whose board is enabled — once now (for overdue guilds / a
+    // Railway restart) and every 30 seconds after. Channel + message
+    // id are persisted, so a restart just resumes the refresh.
     await refreshFgBoards(readyClient, store, activity).catch(() => undefined);
     const boardTimer = setInterval(() => {
       void refreshFgBoards(readyClient, store, activity).catch(() => undefined);
     }, FG_BOARD_REFRESH_INTERVAL_MS);
     boardTimer.unref?.();
-    log("FG leaderboards: auto-posted boards refresh every 10 minutes (/fg board setup).");
+    log("FG leaderboard: auto-posted board refreshes every 30 seconds (/fg board setup).");
 
     // Grants made while the bot was down (e.g. during a Railway
     // redeploy) never fire GuildAuditLogEntryCreate — sweep the last
@@ -208,7 +208,8 @@ async function main(): Promise<void> {
       // an old message): answer it instead of leaving it to fail.
       if (
         interaction.customId.startsWith("wild-help:") ||
-        interaction.customId.startsWith("fg-share:")
+        interaction.customId.startsWith("fg-share:") ||
+        interaction.customId.startsWith("fg-me:")
       ) {
         return;
       }
@@ -225,7 +226,7 @@ async function main(): Promise<void> {
       // else is a modal from an old message — answer it instead of
       // leaving it to fail.
       if (interaction.isModalSubmit()) {
-        if (!interaction.customId.startsWith("fg-board-emotes:")) {
+        if (interaction.customId !== "fg-board-emotes") {
           await interaction
             .reply({
               embeds: [wildMessageEmbed("That form isn't available anymore.")],

@@ -123,9 +123,8 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcLastRotationMs: null,
     fgBoardEnabled: false,
     fgBoardChannelId: null,
-    fgBoardMessageIds: { message: null, voice: null },
-    boardEmotesMessages: [],
-    boardEmotesVoice: [],
+    fgBoardMessageId: null,
+    boardEmotes: [],
     fgMains: {},
     ...partial,
   };
@@ -255,7 +254,7 @@ test("/help fg page 3 has auth remove, auth list, top, me, main, and vc setup an
   assert.equal(result.page.fields.length, 7);
   assert.equal(result.page.fields[0].name, "`/fg auth remove @member`");
   assert.equal(result.page.fields[1].name, "`/fg auth list [@role]`");
-  assert.equal(result.page.fields[2].name, "`/fg top [type] [timeframe]`");
+  assert.equal(result.page.fields[2].name, "`/fg top [timeframe]`");
   assert.equal(result.page.fields[3].name, "`/fg me [@user]`");
   assert.equal(result.page.fields[4].name, "`/fg main <name>`");
   assert.equal(result.page.fields[5].name, "`/fg vc setup [#category]`");
@@ -275,7 +274,7 @@ test("/help fg page 4 has vc off and the board commands, and a Prev button", () 
   assert.equal(result.page.fields[0].name, "`/fg vc off`");
   assert.equal(result.page.fields[1].name, "`/fg board setup [#channel]`");
   assert.equal(result.page.fields[2].name, "`/fg board off`");
-  assert.equal(result.page.fields[3].name, "`/fg board emotes [type]`");
+  assert.equal(result.page.fields[3].name, "`/fg board emotes`");
   assert.deepEqual(
     result.page.buttons.map((button) => button.label),
     ["Prev", "Back"],
@@ -378,7 +377,7 @@ test("normal user FG page shows top and me only", () => {
   if (result.kind !== "embed") return;
   assert.equal(result.page.title, "Help - FG");
   assert.equal(result.page.fields.length, 2);
-  assert.equal(result.page.fields[0].name, "`/fg top [type] [timeframe]`");
+  assert.equal(result.page.fields[0].name, "`/fg top [timeframe]`");
   assert.equal(result.page.fields[1].name, "`/fg me [@user]`");
   assert.equal(result.page.description, "Personal FG roles");
   assert.deepEqual(
@@ -437,14 +436,14 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
-    "`/fg top [type] [timeframe]`",
+    "`/fg top [timeframe]`",
     "`/fg me [@user]`",
     "`/fg vc setup [#category]`",
     "`/fg vc rotate`",
     "`/fg vc off`",
     "`/fg board setup [#channel]`",
     "`/fg board off`",
-    "`/fg board emotes [type]`",
+    "`/fg board emotes`",
   ]);
   // Staff admin (not whitelisted, owns no FG role): like the owner for
   // FG — creation, sharing, and auth included — except rename/icon/remove
@@ -462,14 +461,14 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
-    "`/fg top [type] [timeframe]`",
+    "`/fg top [timeframe]`",
     "`/fg me [@user]`",
     "`/fg vc setup [#category]`",
     "`/fg vc rotate`",
     "`/fg vc off`",
     "`/fg board setup [#channel]`",
     "`/fg board off`",
-    "`/fg board emotes [type]`",
+    "`/fg board emotes`",
   ]);
   // Whitelisted staff: creation, listing, sharing, and auth.
   assert.deepEqual(seen(WHITELISTED), [
@@ -483,7 +482,7 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
-    "`/fg top [type] [timeframe]`",
+    "`/fg top [timeframe]`",
     "`/fg me [@user]`",
   ]);
   // FG owner: their own role, sharing, and auth — nothing admin-only.
@@ -499,7 +498,7 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
-    "`/fg top [type] [timeframe]`",
+    "`/fg top [timeframe]`",
     "`/fg me [@user]`",
     "`/fg main <name>`",
   ]);
@@ -511,13 +510,13 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg members`",
     "`/fg share @member`",
     "`/fg kick @member`",
-    "`/fg top [type] [timeframe]`",
+    "`/fg top [timeframe]`",
     "`/fg me [@user]`",
     "`/fg main <name>`",
   ]);
-  assert.deepEqual(seen(SHARER), ["`/fg members`", "`/fg share @member`", "`/fg kick @member`", "`/fg top [type] [timeframe]`", "`/fg me [@user]`"]);
+  assert.deepEqual(seen(SHARER), ["`/fg members`", "`/fg share @member`", "`/fg kick @member`", "`/fg top [timeframe]`", "`/fg me [@user]`"]);
   // Plain member: only the activity commands.
-  assert.deepEqual(seen(NORMAL), ["`/fg top [type] [timeframe]`", "`/fg me [@user]`"]);
+  assert.deepEqual(seen(NORMAL), ["`/fg top [timeframe]`", "`/fg me [@user]`"]);
 });
 
 test("personas see the right categories on the main page", () => {
@@ -585,7 +584,7 @@ test("normal prefix user sees FG only, with prefix syntax", () => {
   if (fg.kind === "embed") {
     // The activity commands are open to everyone, prefix form.
     assert.equal(fg.page.fields.length, 2);
-    assert.equal(fg.page.fields[0].name, "`,fg top [messages|voice|daily|weekly|monthly]`");
+    assert.equal(fg.page.fields[0].name, "`,fg top [daily|weekly|monthly]`");
     assert.equal(fg.page.fields[1].name, "`,fg me [@user]`");
     assert.equal(fg.page.description, "Personal FG roles");
   }

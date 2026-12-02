@@ -329,16 +329,14 @@ function parseFgPrefix(
       args.subcommand = action;
       return { command: "fg", args };
     case "top": {
-      // ,fg top [messages|voice|daily|weekly|monthly] — one optional
-      // word: a type picks that board (daily), a timeframe picks that
-      // window (both boards). No other forms.
+      // ,fg top [daily|weekly|monthly] — one optional word, a
+      // timeframe only. The messages|voice words are gone: the
+      // board is one combined leaderboard now.
       const word = tail[0]?.toLowerCase();
       if (tail[1] !== undefined) {
         return usage("Use ,help fg to see FG commands.");
       }
-      if (word === "messages" || word === "voice") {
-        args.strings.type = word;
-      } else if (word === "daily" || word === "weekly" || word === "monthly") {
+      if (word === "daily" || word === "weekly" || word === "monthly") {
         args.strings.timeframe = word;
       } else if (word !== undefined) {
         return usage("Use ,help fg to see FG commands.");

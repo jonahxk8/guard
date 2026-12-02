@@ -5,11 +5,13 @@ import { ConfigStore, GuildSettings } from "./config-store.js";
 import { ActivityStore } from "./activity.js";
 import {
   FG_BOARD_REFRESH_INTERVAL_MS,
-  buildLeaderboardEmbeds,
+  LEADERBOARD_TITLE,
+  buildLeaderboardEmbed,
   disableFgBoards,
   parseBoardEmotes,
   rankBadge,
   refreshFgBoards,
+  resetFooterText,
   setupFgBoards,
 } from "./fg-board.js";
 
@@ -47,9 +49,8 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcLastRotationMs: null,
     fgBoardEnabled: false,
     fgBoardChannelId: null,
-    fgBoardMessageIds: { message: null, voice: null },
-    boardEmotesMessages: [],
-    boardEmotesVoice: [],
+    fgBoardMessageId: null,
+    boardEmotes: [],
     fgMains: {},
     ...partial,
   };
@@ -225,51 +226,132 @@ test("rankBadge uses the custom string verbatim, blank or missing falls back to 
 });
 
 // ---------------------------------------------------------------------------
-// Board embeds: custom emotes per type
+// The single combined board: title, plain reset footer, both numbers
 // ---------------------------------------------------------------------------
 
-test("buildLeaderboardEmbeds renders each type's custom emotes, defaults otherwise", () => {
+test("resetFooterText is plain words per timeframe, never a timestamp", () => {
+  assert.equal(resetFooterText("daily"), "Reset in a day");
+  assert.equal(resetFooterText("weekly"), "Reset in a week");
+  assert.equal(resetFooterText("monthly"), "Reset in a month");
+  for (const timeframe of ["daily", "weekly", "monthly"] as const) {
+    assert.doesNotMatch(resetFooterText(timeframe), /<t:/);
+  }
+});
+
+test("buildLeaderboardEmbed is one board titled 'FG Leaderboard' with a plain reset footer", () => {
+  const guild = makeGuild([], [FG_ROLE_ID, FG_ROLE_2_ID]);
+  const activity = new ActivityStore(null);
+  activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, "board-one-1", "1");
+  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, NOON_TODAY + 3_600_000, "2");
+  for (const timeframe of ["daily", "weekly", "monthly"] as const) {
+    const embed = buildLeaderboardEmbed(
+      guild,
+      activity,
+      [FG_ROLE_ID, FG_ROLE_2_ID],
+      timeframe,
+      NOON_TODAY,
+    );
+    const json = embed.toJSON();
+    assert.equal(json.title, "FG Leaderboard");
+    assert.equal(json.title, LEADERBOARD_TITLE);
+    // Regression: the footer used to render literally as
+    // "Reset <t:1796256000:R>" — footers never parse timestamps.
+    assert.doesNotMatch(json.footer?.text ?? "", /<t:/);
+    assert.equal(json.footer?.text, resetFooterText(timeframe));
+  }
+  const daily = buildLeaderboardEmbed(guild, activity, [FG_ROLE_ID], "daily", NOON_TODAY).toJSON();
+  assert.equal(daily.footer?.text, "Reset in a day");
+});
+
+test("buildLeaderboardEmbed ranks by combined score and shows both numbers per row", () => {
+  const roleIds = Array.from({ length: 12 }, (_, i) => `6000000000000000${String(i).padStart(2, "0")}`);
+  const guild = makeGuild([], roleIds);
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  for (let i = 0; i < 12; i++) {
+    for (let m = 0; m < i; m++) {
+      activity.recordMessage(GUILD_ID, roleIds[i], MEMBER_ID, now, `board-rank-${i}-${m}`, "1");
+    }
+    if (i % 2 === 0) {
+      activity.creditVc(GUILD_ID, roleIds[i], MEMBER_ID, now, now + 3_600_000, "2");
+    }
+  }
+  const embed = buildLeaderboardEmbed(guild, activity, roleIds, "daily", now).toJSON();
+  const rows = (embed.description ?? "").split("\n");
+  assert.equal(rows[0], "─".repeat(24));
+  // Combined score: crew i has i messages + (even ? 120 VC pts : 0),
+  // so the even crews lead, then the odd ones by messages.
+  assert.equal(rows.length, 11);
+  assert.equal(rows[1], `🥇 <@&${roleIds[10]}> - **10** msgs · **1h**`);
+  assert.equal(rows[2], `🥈 <@&${roleIds[8]}> - **8** msgs · **1h**`);
+  assert.equal(rows[3], `🥉 <@&${roleIds[6]}> - **6** msgs · **1h**`);
+  assert.equal(rows[6], `6️⃣ <@&${roleIds[0]}> - **0** msgs · **1h**`);
+  assert.equal(rows[7], `7️⃣ <@&${roleIds[11]}> - **11** msgs · **0h**`);
+  assert.equal(rows[10], `🔟 <@&${roleIds[5]}> - **5** msgs · **0h**`);
+});
+
+test("buildLeaderboardEmbed uses '1 msg', commas, and compact hours", () => {
+  const roleB = "600000000000000099";
+  const guild = makeGuild([], [FG_ROLE_ID, roleB]);
+  const activity = new ActivityStore(null);
+  activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, "board-singular-1", "1");
+  for (let i = 0; i < 1510; i++) {
+    activity.recordMessage(GUILD_ID, roleB, MEMBER_ID, NOON_TODAY, `board-comma-${i}`, "1");
+  }
+  activity.creditVc(GUILD_ID, roleB, MEMBER_ID, NOON_TODAY, NOON_TODAY + 5_400_000, "2");
+  const embed = buildLeaderboardEmbed(guild, activity, [FG_ROLE_ID, roleB], "daily", NOON_TODAY).toJSON();
+  const rows = (embed.description ?? "").split("\n");
+  assert.equal(rows[1], `🥇 <@&${roleB}> - **1,510** msgs · **1.5h**`);
+  assert.equal(rows[2], `🥈 <@&${FG_ROLE_ID}> - **1** msg · **0h**`);
+});
+
+test("buildLeaderboardEmbed with no activity says 'No activity yet.'", () => {
+  const guild = makeGuild([], [FG_ROLE_ID]);
+  const activity = new ActivityStore(null);
+  const embed = buildLeaderboardEmbed(guild, activity, [FG_ROLE_ID], "daily", NOON_TODAY).toJSON();
+  assert.equal(embed.title, "FG Leaderboard");
+  assert.equal(embed.description, "No activity yet.");
+  assert.equal(embed.footer?.text, "Reset in a day");
+});
+
+test("buildLeaderboardEmbed renders the single custom emote list, defaults otherwise", () => {
   const guild = makeGuild([], [FG_ROLE_ID, FG_ROLE_2_ID]);
   const activity = new ActivityStore(null);
   activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, "board-emote-1", "1");
   activity.recordMessage(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID, NOON_TODAY, "board-emote-2", "1");
   activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, NOON_TODAY + 3_600_000, "2");
-  const embeds = buildLeaderboardEmbeds(
+  const embed = buildLeaderboardEmbed(
     guild,
     activity,
     [FG_ROLE_ID, FG_ROLE_2_ID],
     "daily",
     NOON_TODAY,
-    { message: ["<:gold:111111111111111111>"], voice: [] },
-  );
-  const messageDescription = embeds.message.toJSON().description ?? "";
-  assert.match(messageDescription, /^─{24}\n<:gold:111111111111111111> <@&/);
-  assert.match(messageDescription, /\n🥈 <@&/);
-  const voiceDescription = embeds.voice.toJSON().description ?? "";
-  assert.match(voiceDescription, /^─{24}\n🥇 <@&/);
+    ["<:gold:111111111111111111>"],
+  ).toJSON();
+  const rows = (embed.description ?? "").split("\n");
+  assert.equal(rows[0], "─".repeat(24));
+  assert.match(rows[1], /<:gold:111111111111111111> <@&/);
+  assert.match(rows[2], /🥈 <@&/);
 });
 
 // ---------------------------------------------------------------------------
 // setup / off
 // ---------------------------------------------------------------------------
 
-test("setupFgBoards posts both daily boards and stores their ids", async () => {
+test("setupFgBoards posts one daily board and stores its id", async () => {
   const { channel, posted } = makePostableChannel(CHANNEL_ID, "leaderboards");
   const config = createStore(makeSettings());
   const guild = makeGuild([channel as unknown as Record<string, unknown>]);
   const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_ID, NOON_TODAY);
   assert.equal(result.ok, true);
   assert.equal(result.channelId, CHANNEL_ID);
-  assert.equal(posted.length, 2);
-  assert.equal(posted[0].embeds[0].toJSON().title, "Daily Message Leaderboard");
-  assert.equal(posted[1].embeds[0].toJSON().title, "Daily Voice Leaderboard");
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].embeds[0].toJSON().title, "FG Leaderboard");
+  assert.equal(result.messageId, posted[0].id);
   const settings = config.getSettings();
   assert.equal(settings.fgBoardEnabled, true);
   assert.equal(settings.fgBoardChannelId, CHANNEL_ID);
-  assert.deepEqual(settings.fgBoardMessageIds, {
-    message: posted[0].id,
-    voice: posted[1].id,
-  });
+  assert.equal(settings.fgBoardMessageId, posted[0].id);
 });
 
 test("setupFgBoards in an unpostable channel fails and stores nothing", async () => {
@@ -284,7 +366,7 @@ test("setupFgBoards in an unpostable channel fails and stores nothing", async ()
   const guild = makeGuild([broken as unknown as Record<string, unknown>]);
   const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_ID, NOON_TODAY);
   assert.equal(result.ok, false);
-  assert.match(result.error ?? "", /Couldn't post the leaderboards/);
+  assert.match(result.error ?? "", /Couldn't post the leaderboard/);
   assert.equal(config.getSettings().fgBoardEnabled, false);
   assert.equal(config.getSettings().fgBoardChannelId, null);
   assert.equal(config.getSaveCount(), 0);
@@ -298,7 +380,7 @@ test("setupFgBoards in a missing channel fails and stores nothing", async () => 
   assert.equal(config.getSettings().fgBoardEnabled, false);
 });
 
-test("re-running setup in another channel deletes the old boards and posts fresh ones", async () => {
+test("re-running setup in another channel deletes the old board and posts a fresh one", async () => {
   const first = makePostableChannel(CHANNEL_ID, "leaderboards");
   const second = makePostableChannel(CHANNEL_B_ID, "boards-2");
   const config = createStore(makeSettings());
@@ -309,62 +391,59 @@ test("re-running setup in another channel deletes the old boards and posts fresh
   const activity = new ActivityStore(null);
   const firstResult = await setupFgBoards(guild, config.store, activity, CHANNEL_ID, NOON_TODAY);
   assert.equal(firstResult.ok, true);
-  assert.equal(first.posted.length, 2);
+  assert.equal(first.posted.length, 1);
   const secondResult = await setupFgBoards(guild, config.store, activity, CHANNEL_B_ID, NOON_TODAY);
   assert.equal(secondResult.ok, true);
-  assert.equal(second.posted.length, 2);
+  assert.equal(second.posted.length, 1);
   assert.equal(first.posted.every((message) => message.deleted), true);
   assert.equal(config.getSettings().fgBoardChannelId, CHANNEL_B_ID);
-  assert.equal(config.getSettings().fgBoardMessageIds.message, second.posted[0].id);
+  assert.equal(config.getSettings().fgBoardMessageId, second.posted[0].id);
 });
 
-test("re-running setup when the old channel is gone still posts fresh boards", async () => {
+test("re-running setup when the old channel is gone still posts a fresh board", async () => {
   const first = makePostableChannel(CHANNEL_ID, "leaderboards");
   const second = makePostableChannel(CHANNEL_B_ID, "boards-2");
   const config = createStore(
     makeSettings({
       fgBoardEnabled: true,
       fgBoardChannelId: CHANNEL_ID,
-      fgBoardMessageIds: { message: "900000000000000001", voice: "900000000000000002" },
+      fgBoardMessageId: "900000000000000001",
     }),
   );
   // The old channel is gone from the cache; only the new one exists.
   const guild = makeGuild([second.channel as unknown as Record<string, unknown>]);
   const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_B_ID, NOON_TODAY);
   assert.equal(result.ok, true);
-  assert.equal(second.posted.length, 2);
+  assert.equal(second.posted.length, 1);
   assert.equal(first.posted.length, 0);
 });
 
-test("disableFgBoards stops the refresh and leaves the posted boards in place", async () => {
+test("disableFgBoards stops the refresh and leaves the posted board in place", async () => {
   const config = createStore(
     makeSettings({
       fgBoardEnabled: true,
       fgBoardChannelId: CHANNEL_ID,
-      fgBoardMessageIds: { message: "900000000000000001", voice: "900000000000000002" },
+      fgBoardMessageId: "900000000000000001",
     }),
   );
   await disableFgBoards(config.store, GUILD_ID);
   assert.equal(config.getSettings().fgBoardEnabled, false);
   assert.equal(config.getSettings().fgBoardChannelId, CHANNEL_ID);
-  assert.deepEqual(config.getSettings().fgBoardMessageIds, {
-    message: "900000000000000001",
-    voice: "900000000000000002",
-  });
+  assert.equal(config.getSettings().fgBoardMessageId, "900000000000000001");
   const before = config.getSaveCount();
   await disableFgBoards(config.store, GUILD_ID);
   assert.equal(config.getSaveCount(), before);
 });
 
 // ---------------------------------------------------------------------------
-// refresh: 10-minute interval
+// refresh: 30-second interval
 // ---------------------------------------------------------------------------
 
-test("FG_BOARD_REFRESH_INTERVAL_MS is 10 minutes", () => {
-  assert.equal(FG_BOARD_REFRESH_INTERVAL_MS, 10 * 60 * 1000);
+test("FG_BOARD_REFRESH_INTERVAL_MS is 30 seconds", () => {
+  assert.equal(FG_BOARD_REFRESH_INTERVAL_MS, 30 * 1000);
 });
 
-test("refreshFgBoards edits both posted messages with fresh boards", async () => {
+test("refreshFgBoards edits the one posted message with a fresh board", async () => {
   const { channel, posted } = makePostableChannel(CHANNEL_ID, "leaderboards");
   const config = createStore(
     makeSettings({
@@ -377,13 +456,13 @@ test("refreshFgBoards edits both posted messages with fresh boards", async () =>
   await setupFgBoards(guild, config.store, activity, CHANNEL_ID, NOON_TODAY);
   activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, "board-refresh-1", "1");
   await refreshFgBoards(makeClient([guild]), config.store, activity, NOON_TODAY);
+  assert.equal(posted.length, 1);
   assert.equal(posted[0].edits.length, 1);
-  assert.equal(posted[1].edits.length, 1);
-  const edited = posted[0].edits[0].embeds as Array<{ toJSON: () => { description?: string } }>;
-  assert.match(edited[0].toJSON().description ?? "", /\*\*1\*\* messages/);
-  // Ids are unchanged: the messages were edited, not re-posted.
-  assert.equal(config.getSettings().fgBoardMessageIds.message, posted[0].id);
-  assert.equal(config.getSettings().fgBoardMessageIds.voice, posted[1].id);
+  const edited = posted[0].edits[0].embeds as Array<{ toJSON: () => { description?: string; title?: string } }>;
+  assert.equal(edited[0].toJSON().title, "FG Leaderboard");
+  assert.match(edited[0].toJSON().description ?? "", /\*\*1\*\* msg · \*\*0h\*\*/);
+  // Id is unchanged: the message was edited, not re-posted.
+  assert.equal(config.getSettings().fgBoardMessageId, posted[0].id);
 });
 
 test("refreshFgBoards re-posts a message deleted by hand and stores the new id", async () => {
@@ -401,12 +480,10 @@ test("refreshFgBoards re-posts a message deleted by hand and stores the new id",
     restore();
   }
   assert.equal(errors.length, 1);
-  assert.match(String(errors[0][1] ?? ""), /re-posting the message board/);
-  assert.equal(posted.length, 3);
-  assert.equal(config.getSettings().fgBoardMessageIds.message, posted[2].id);
-  assert.notEqual(config.getSettings().fgBoardMessageIds.message, oldMessageId);
-  // The voice board was still edited in place.
-  assert.equal(posted[1].edits.length, 1);
+  assert.match(String(errors[0][1] ?? ""), /re-posting the board/);
+  assert.equal(posted.length, 2);
+  assert.equal(config.getSettings().fgBoardMessageId, posted[1].id);
+  assert.notEqual(config.getSettings().fgBoardMessageId, oldMessageId);
 });
 
 test("refreshFgBoards with the channel gone logs a warning and keeps the config", async () => {
@@ -415,7 +492,7 @@ test("refreshFgBoards with the channel gone logs a warning and keeps the config"
     makeSettings({
       fgBoardEnabled: true,
       fgBoardChannelId: CHANNEL_ID,
-      fgBoardMessageIds: { message: "900000000000000001", voice: "900000000000000002" },
+      fgBoardMessageId: "900000000000000001",
     }),
   );
   // The channel is gone from the cache.
@@ -432,13 +509,10 @@ test("refreshFgBoards with the channel gone logs a warning and keeps the config"
   const settings = config.getSettings();
   assert.equal(settings.fgBoardEnabled, true);
   assert.equal(settings.fgBoardChannelId, CHANNEL_ID);
-  assert.deepEqual(settings.fgBoardMessageIds, {
-    message: "900000000000000001",
-    voice: "900000000000000002",
-  });
+  assert.equal(settings.fgBoardMessageId, "900000000000000001");
 });
 
-test("refreshFgBoards skips guilds whose boards are off", async () => {
+test("refreshFgBoards skips guilds whose board is off", async () => {
   const { channel, posted } = makePostableChannel(CHANNEL_ID, "leaderboards");
   const config = createStore(makeSettings());
   const guild = makeGuild([channel as unknown as Record<string, unknown>]);

@@ -54,9 +54,8 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcLastRotationMs: null,
     fgBoardEnabled: false,
     fgBoardChannelId: null,
-    fgBoardMessageIds: { message: null, voice: null },
-    boardEmotesMessages: [],
-    boardEmotesVoice: [],
+    fgBoardMessageId: null,
+    boardEmotes: [],
     fgMains: {},
     ...partial,
   };

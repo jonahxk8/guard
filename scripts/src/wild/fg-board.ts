@@ -4,27 +4,34 @@ import {
   ActivityStore,
   datesForTimeframe,
   formatCountCommas,
-  formatHoursOneDecimal,
+  formatHoursCompact,
   RANK_BADGES,
-  timeframeResetMs,
   type LeaderboardTimeframe,
 } from "./activity.js";
 import { wildFieldEmbed } from "./embeds.js";
 import { describeDiscordError } from "./reply.js";
 
 /**
- * FG leaderboards, Bleed-style: top 10 FG crews by messages and by
- * voice, daily / weekly / monthly windows, posted as two embeds.
+ * The FG leaderboard, Bleed-style: ONE board for both voice and
+ * chat, top 10 FG crews by combined score (messages + voice: 1 pt
+ * per counted message, 2 pts per VC minute — the same score the VC
+ * rotation uses). Each row shows both numbers.
  *
  * What is copied from Bleed's activity leaderboards (see the user's
  * screenshots of Bleed in Isha):
- * - One board per type: "Daily Message Leaderboard" / "Daily Voice
- *   Leaderboard" (title changes with the timeframe), a thin divider
- *   under the title, then ranked rows, then a "Reset ..." footer line.
- * - Rows: rank badge + @role mention + " - **<count>** messages"
- *   (count bold, unit plain) or " - **<hours>** hours" (1 decimal).
+ * - One board: title "FG Leaderboard", a thin divider under the
+ *   title, then ranked rows, then a "Reset ..." footer line. The
+ *   timeframe is conveyed by the footer only ("Reset in a day" =
+ *   daily, "Reset in a week" = weekly, "Reset in a month" =
+ *   monthly) — never by the title, and never as a Discord timestamp:
+ *   embed footers are plain text and never parse <t:...> markdown,
+ *   so the old "Reset <t:unix:R>" footer rendered literally.
+ * - Rows: rank badge + @role mention + " - **<count>** msgs ·
+ *   **<hours>h**" (counts comma-formatted, voice hours compact:
+ *   at most 1 decimal, ".0" trimmed, "h" unit — "0h", "2h",
+ *   "12.5h"; "1 msg" for a single message).
  * - Top 10 rows. Three timeframes: Daily / Weekly / Monthly.
- * - Boards auto-update every 10 minutes, posted in a channel and
+ * - Boards auto-update every 30 seconds, posted in a channel and
  *   edited in place.
  *
  * What is NOT copied:
@@ -35,44 +42,44 @@ import { describeDiscordError } from "./reply.js";
  *   text). Unicode badges stand in instead: 🥇🥈🥉 for 1st–3rd,
  *   keycap digits for 4th–10th. This is a deliberate, documented
  *   exception to Wild's no-emoji rule — the badges ARE the Bleed
- *   look. There is no custom-rank-emote config (Bleed's emotes
- *   modal) — that piece is skipped.
- * - Bleed ranks individual members; Wild's FG leaderboards rank FG
- *   CREWS (roles) — the FG board stays crew-based.
+ *   look. Admins can set custom rank emotes with /fg board emotes
+ *   (one list for the one board, a modal, slash only).
+ * - Bleed ranks individual members; Wild's FG leaderboard ranks FG
+ *   CREWS (roles) — the board stays crew-based.
  *
  * Rank badges are Unicode by default (🥇🥈🥉, then keycap digits).
- * Admins can set custom rank emotes per board type with
- * /fg board emotes (a modal, slash only): one emoji per line, 1st–
- * 10th place, blank line = default for that rank. A custom emoji
- * must come from a server Wild is in, otherwise it renders as
- * broken text — validation checks the format only, never the cache.
- * There is no way to set custom emotes from a `,fg` prefix command
- * (modals need an interaction); the prefix version just says so.
+ * Admins can set custom rank emotes with /fg board emotes (a modal,
+ * slash only): one emoji per line, 1st–10th place, blank line =
+ * default for that rank. A custom emoji must come from a server
+ * Wild is in, otherwise it renders as broken text — validation
+ * checks the format only, never the cache. There is no way to set
+ * custom emotes from a `,fg` prefix command (modals need an
+ * interaction); the prefix version just says so.
  *
- * The /fg me personal card is untouched by this restyle — it stays
- * the Statbot-style card.
+ * The /fg me personal card is a separate, paged card — see
+ * fg-booster.ts.
  */
 
-/** How often the auto-posted boards refresh (Bleed: every 10 minutes). */
-export const FG_BOARD_REFRESH_INTERVAL_MS = 10 * 60 * 1_000;
+/** How often the auto-posted board refreshes (one edit per guild per 30s). */
+export const FG_BOARD_REFRESH_INTERVAL_MS = 30 * 1_000;
 
-export type LeaderboardType = "messages" | "voice";
+/** The one board's title — the timeframe lives in the footer, never here. */
+export const LEADERBOARD_TITLE = "FG Leaderboard";
 
 /** Thin divider under the board title, like Bleed's board. */
 export const LEADERBOARD_DIVIDER = "─".repeat(24);
 
-/** "Daily Message Leaderboard", "Weekly Voice Leaderboard", ... */
-export function leaderboardTitle(
-  timeframe: LeaderboardTimeframe,
-  type: LeaderboardType,
-): string {
-  const frame =
-    timeframe === "daily"
-      ? "Daily"
-      : timeframe === "weekly"
-        ? "Weekly"
-        : "Monthly";
-  return `${frame} ${type === "messages" ? "Message" : "Voice"} Leaderboard`;
+/**
+ * The board's plain-text reset line: footers never parse timestamp
+ * markdown, so this is words only — "Reset in a day" (daily),
+ * "Reset in a week" (weekly), "Reset in a month" (monthly).
+ */
+export function resetFooterText(timeframe: LeaderboardTimeframe): string {
+  return timeframe === "daily"
+    ? "Reset in a day"
+    : timeframe === "weekly"
+      ? "Reset in a week"
+      : "Reset in a month";
 }
 
 /**
@@ -136,9 +143,9 @@ function roleMentionOrFallback(guild: Guild, roleId: string): string {
 }
 
 /**
- * One Bleed-style board embed: title, divider, ranked rows, and a
- * "Reset <t:unix:R>" footer counting down to the window's end
- * (Bleed's "Reset in a day"). Rows use the role mention — callers
+ * The one Bleed-style board embed: title "FG Leaderboard", divider,
+ * ranked rows by combined crew score, and a plain-text "Reset in a
+ * day / week / month" footer. Rows use the role mention — callers
  * send with allowedMentions { parse: [] } so it never pings anyone.
  * Empty boards say "No activity yet." instead of showing no rows.
  */
@@ -147,70 +154,33 @@ export function buildLeaderboardEmbed(
   activity: ActivityStore,
   roleIds: string[],
   timeframe: LeaderboardTimeframe,
-  type: LeaderboardType,
   nowMs: number = Date.now(),
   customEmotes: readonly string[] = [],
 ): EmbedBuilder {
   const dates = datesForTimeframe(nowMs, timeframe);
-  const entries = activity.getTopCrewsByStat(
+  const entries = activity.getTopCrewsInRange(
     guild.id,
     roleIds,
     10,
     dates,
-    type === "messages" ? "messages" : "vcSeconds",
   );
   const rows = entries.map((entry, index) => {
     const badge = rankBadge(customEmotes, index);
     const role = roleMentionOrFallback(guild, entry.roleId);
-    return type === "messages"
-      ? `${badge} ${role} - **${formatCountCommas(entry.messages)}** messages`
-      : `${badge} ${role} - **${formatHoursOneDecimal(entry.vcSeconds)}** hours`;
+    const messages =
+      entry.messages === 1 ? "msg" : "msgs";
+    return `${badge} ${role} - **${formatCountCommas(entry.messages)}** ${messages} · **${formatHoursCompact(entry.vcSeconds)}**`;
   });
   const description =
     rows.length > 0
       ? `${LEADERBOARD_DIVIDER}\n${rows.join("\n")}`
       : "No activity yet.";
-  const resetUnix = Math.floor(timeframeResetMs(nowMs, timeframe) / 1000);
   return wildFieldEmbed(
-    leaderboardTitle(timeframe, type),
+    LEADERBOARD_TITLE,
     [],
     description,
-    { footerText: `Reset <t:${resetUnix}:R>` },
+    { footerText: resetFooterText(timeframe) },
   );
-}
-
-/** Both boards for a timeframe: message first, then voice. Pass each type's custom emotes (or none for defaults). */
-export function buildLeaderboardEmbeds(
-  guild: Guild,
-  activity: ActivityStore,
-  roleIds: string[],
-  timeframe: LeaderboardTimeframe,
-  nowMs: number = Date.now(),
-  emotes: {
-    message: readonly string[];
-    voice: readonly string[];
-  } = { message: [], voice: [] },
-): { message: EmbedBuilder; voice: EmbedBuilder } {
-  return {
-    message: buildLeaderboardEmbed(
-      guild,
-      activity,
-      roleIds,
-      timeframe,
-      "messages",
-      nowMs,
-      emotes.message,
-    ),
-    voice: buildLeaderboardEmbed(
-      guild,
-      activity,
-      roleIds,
-      timeframe,
-      "voice",
-      nowMs,
-      emotes.voice,
-    ),
-  };
 }
 
 interface PostableChannel {
@@ -268,7 +238,7 @@ function resolvePostableChannel(
 
 function logBoardWarning(message: string, error?: unknown): void {
   console.error(
-    "[wild] FG leaderboards:",
+    "[wild] FG leaderboard:",
     message,
     error === undefined ? "" : describeDiscordError(error),
   );
@@ -276,18 +246,18 @@ function logBoardWarning(message: string, error?: unknown): void {
 
 export interface FgBoardSetupResult {
   ok: boolean;
-  /** Plain error when the boards could not be posted. */
+  /** Plain error when the board could not be posted. */
   error?: string;
   channelId: string | null;
-  messageIds?: { message: string; voice: string };
+  messageId?: string;
 }
 
 /**
- * Post the daily boards in a channel and store their ids, turning
- * the 10-minute refresh on. Re-running setup in another channel
- * moves the boards: the old posted messages are deleted
- * best-effort, then fresh ones are posted. A failed post stores
- * nothing — the old config stays as it was.
+ * Post the daily board in a channel and store its id, turning the
+ * 30-second refresh on. Re-running setup in another channel moves
+ * the board: the old posted message is deleted best-effort, then a
+ * fresh one is posted. A failed post stores nothing — the old
+ * config stays as it was.
  */
 export async function setupFgBoards(
   guild: Guild,
@@ -302,78 +272,59 @@ export async function setupFgBoards(
     return {
       ok: false,
       error:
-        "Couldn't post the leaderboards in that channel. Check the bot can send messages there and try again.",
+        "Couldn't post the leaderboard in that channel. Check the bot can send messages there and try again.",
       channelId: null,
     };
   }
 
-  // Move, not duplicate: delete the old posted boards best-effort.
-  const old = settings.fgBoardMessageIds ?? { message: null, voice: null };
-  if (settings.fgBoardChannelId) {
+  // Move, not duplicate: delete the old posted board best-effort.
+  const oldMessageId = settings.fgBoardMessageId ?? null;
+  if (settings.fgBoardChannelId && oldMessageId) {
     const oldChannel = resolvePostableChannel(guild, settings.fgBoardChannelId);
     if (oldChannel) {
-      for (const id of [old.message, old.voice]) {
-        if (!id) continue;
-        await oldChannel.messages
-          .fetch(id)
-          .then((message) => message.delete())
-          .catch(() => undefined);
-      }
+      await oldChannel.messages
+        .fetch(oldMessageId)
+        .then((message) => message.delete())
+        .catch(() => undefined);
     }
   }
 
-  const embeds = buildLeaderboardEmbeds(
+  const embed = buildLeaderboardEmbed(
     guild,
     activity,
     Object.keys(settings.fgRoles),
     "daily",
     nowMs,
-    {
-      message: settings.boardEmotesMessages ?? [],
-      voice: settings.boardEmotesVoice ?? [],
-    },
+    settings.boardEmotes ?? [],
   );
   let postedMessage: { id: string } | null = null;
   try {
     postedMessage = await channel.send({
-      embeds: [embeds.message],
+      embeds: [embed],
       allowedMentions: { parse: [] },
     });
-    const postedVoice = await channel.send({
-      embeds: [embeds.voice],
-      allowedMentions: { parse: [] },
-    });
-    const messageIds = { message: postedMessage.id, voice: postedVoice.id };
     await store.set(guild.id, {
       ...settings,
       fgBoardEnabled: true,
       fgBoardChannelId: channel.id,
-      fgBoardMessageIds: messageIds,
+      fgBoardMessageId: postedMessage.id,
     });
-    return { ok: true, channelId: channel.id, messageIds };
+    return { ok: true, channelId: channel.id, messageId: postedMessage.id };
   } catch (error) {
-    // A half-posted pair is worse than none: remove the first
-    // message best-effort and store nothing.
-    if (postedMessage) {
-      await channel.messages
-        .fetch(postedMessage.id)
-        .then((message) => message.delete())
-        .catch(() => undefined);
-    }
     logBoardWarning(
-      `could not post the leaderboards in server ${guild.id}:`,
+      `could not post the leaderboard in server ${guild.id}:`,
       error,
     );
     return {
       ok: false,
       error:
-        "Couldn't post the leaderboards in that channel. Check the bot can send messages there and try again.",
+        "Couldn't post the leaderboard in that channel. Check the bot can send messages there and try again.",
       channelId: null,
     };
   }
 }
 
-/** Stop the 10-minute refresh. Posted boards are left in place. */
+/** Stop the 30-second refresh. The posted board is left in place. */
 export async function disableFgBoards(
   store: ConfigStore,
   guildId: string,
@@ -384,8 +335,8 @@ export async function disableFgBoards(
 }
 
 /**
- * Refresh one guild's posted boards: edit both stored messages with
- * fresh daily boards. A message deleted by hand is re-posted and the
+ * Refresh one guild's posted board: edit the stored message with a
+ * fresh daily board. A message deleted by hand is re-posted and the
  * new id stored. A missing/unpostable channel logs a warning and
  * keeps the config — the next refresh retries. Never throws.
  */
@@ -401,68 +352,60 @@ async function refreshOneGuild(
   const channel = resolvePostableChannel(guild, channelId);
   if (!channel) {
     logBoardWarning(
-      `channel ${channelId} is gone or not sendable in server ${guild.id} — boards kept, will retry next refresh.`,
+      `channel ${channelId} is gone or not sendable in server ${guild.id} — board kept, will retry next refresh.`,
     );
     return;
   }
-  const embeds = buildLeaderboardEmbeds(
+  const embed = buildLeaderboardEmbed(
     guild,
     activity,
     Object.keys(settings.fgRoles),
     "daily",
     nowMs,
-    {
-      message: settings.boardEmotesMessages ?? [],
-      voice: settings.boardEmotesVoice ?? [],
-    },
+    settings.boardEmotes ?? [],
   );
-  const nextIds = { ...(settings.fgBoardMessageIds ?? { message: null, voice: null }) };
-  let changed = false;
-  for (const key of ["message", "voice"] as const) {
-    const embed = embeds[key];
-    const storedId = nextIds[key];
-    if (storedId) {
-      try {
-        const message = await channel.messages.fetch(storedId);
-        await message.edit({
-          embeds: [embed],
-          allowedMentions: { parse: [] },
-        });
-        continue;
-      } catch (error) {
-        // Deleted by hand (or the edit was rejected): fall through
-        // and re-post below, storing the new id.
-        logBoardWarning(
-          `re-posting the ${key} board in server ${guild.id} (stored message ${storedId} could not be edited):`,
-          error,
-        );
-      }
-    }
+  const storedId = settings.fgBoardMessageId ?? null;
+  if (storedId) {
     try {
-      const sent = await channel.send({
+      const message = await channel.messages.fetch(storedId);
+      await message.edit({
         embeds: [embed],
         allowedMentions: { parse: [] },
       });
-      nextIds[key] = sent.id;
-      changed = true;
+      return;
     } catch (error) {
+      // Deleted by hand (or the edit was rejected): fall through
+      // and re-post below, storing the new id.
       logBoardWarning(
-        `could not post the ${key} board in server ${guild.id}:`,
+        `re-posting the board in server ${guild.id} (stored message ${storedId} could not be edited):`,
         error,
       );
-      // Keep the old (possibly stale) id — the next refresh retries.
     }
   }
-  if (changed) {
-    await store.set(guild.id, { ...settings, fgBoardMessageIds: nextIds });
+  try {
+    const sent = await channel.send({
+      embeds: [embed],
+      allowedMentions: { parse: [] },
+    });
+    await store.set(guild.id, {
+      ...settings,
+      fgBoardMessageId: sent.id,
+    });
+  } catch (error) {
+    logBoardWarning(
+      `could not post the board in server ${guild.id}:`,
+      error,
+    );
+    // Keep the old (possibly stale) id — the next refresh retries.
   }
 }
 
 /**
- * Refresh every guild whose boards are enabled. Best-effort per
+ * Refresh every guild whose board is enabled. Best-effort per
  * guild: one guild's failure never blocks the others. Called once
  * at startup (for overdue guilds / after a Railway restart) and
- * every 10 minutes from wild.ts.
+ * every 30 seconds from wild.ts. One message edit per guild per
+ * 30s is far under Discord's rate limits.
  */
 export async function refreshFgBoards(
   client: Client,

@@ -15,8 +15,9 @@ export interface WildEmbedOptions {
   /**
    * Footer text. The one exception to "no footer": the activity
    * boards carry a footer so the window is visible on the board
-   * itself — /fg me carries "Server Lookback: Last 14 days", the
-   * Bleed-style leaderboards carry "Reset <t:unix:R>".
+   * itself — /fg me carries "1d — Page 1/3" (and so on), the
+   * Bleed-style leaderboard carries "Reset in a day" (plain text:
+   * footers never parse <t:...> timestamp markdown).
    */
   footerText?: string;
 }
@@ -31,7 +32,7 @@ export interface WildEmbedOptions {
  * - Plain title, no footer, no timestamp, no emojis — except the
  *   activity boards, whose footer is the lookback/reset line (see
  *   WildEmbedOptions), and whose rank badges are the one emoji
- *   exception (Bleed-style leaderboards only — the badges ARE the
+ *   exception (Bleed-style leaderboard only — the badges ARE the
  *   Bleed look).
  * - Description is one short intro line only, when present at all.
  * - One field per item: field name is the command syntax (in the form

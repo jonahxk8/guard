@@ -12,7 +12,9 @@ import {
   formatCount,
   formatCountCommas,
   formatHours,
+  formatHoursCompact,
   formatHoursOneDecimal,
+  formatMessageCount,
   formatStatbotDate,
   formatVcDuration,
   pointsFor,
@@ -63,9 +65,8 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcLastRotationMs: null,
     fgBoardEnabled: false,
     fgBoardChannelId: null,
-    fgBoardMessageIds: { message: null, voice: null },
-    boardEmotesMessages: [],
-    boardEmotesVoice: [],
+    fgBoardMessageId: null,
+    boardEmotes: [],
     fgMains: {},
     ...partial,
   };
@@ -307,6 +308,24 @@ test("formatHours is always two decimals", () => {
   assert.equal(formatHours(21_780), "6.05 hours");
   assert.equal(formatHours(44_100), "12.25 hours");
   assert.equal(formatHours(60_732), "16.87 hours");
+});
+
+test("formatHoursCompact is minimalist: at most 1 decimal, '.0' trimmed, 'h' unit", () => {
+  assert.equal(formatHoursCompact(0), "0h");
+  assert.equal(formatHoursCompact(120), "0h");
+  assert.equal(formatHoursCompact(7_200), "2h");
+  assert.equal(formatHoursCompact(45_000), "12.5h");
+  assert.equal(formatHoursCompact(5_400), "1.5h");
+  assert.equal(formatHoursCompact(1_800), "0.5h");
+  assert.equal(formatHoursCompact(3_600), "1h");
+});
+
+test("formatMessageCount uses commas and correct singular/plural", () => {
+  assert.equal(formatMessageCount(0), "0 messages");
+  assert.equal(formatMessageCount(1), "1 message");
+  assert.equal(formatMessageCount(2), "2 messages");
+  assert.equal(formatMessageCount(29), "29 messages");
+  assert.equal(formatMessageCount(1510), "1,510 messages");
 });
 
 test("formatStatbotDate is UTC and reads like Statbot", () => {

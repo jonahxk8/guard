@@ -150,9 +150,57 @@ test("persists FG base, sharers, and owner settings", async () => {
     // Old configs without the board fields load as off / empty.
     assert.equal(legacy.get(GUILD_ID).fgBoardEnabled, false);
     assert.equal(legacy.get(GUILD_ID).fgBoardChannelId, null);
-    assert.deepEqual(legacy.get(GUILD_ID).fgBoardMessageIds, { message: null, voice: null });
-    assert.deepEqual(legacy.get(GUILD_ID).boardEmotesMessages, []);
-    assert.deepEqual(legacy.get(GUILD_ID).boardEmotesVoice, []);
+    assert.equal(legacy.get(GUILD_ID).fgBoardMessageId, null);
+    assert.deepEqual(legacy.get(GUILD_ID).boardEmotes, []);
+
+    // Old configs that still store the two board message ids and
+    // the per-type emote lists load without error: the two ids are
+    // ignored, and the messages emote list wins the migration.
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        guilds: {
+          [GUILD_ID]: {
+            protectedRoleIds: [],
+            allowedUserIds: [],
+            logChannelId: null,
+            fgBoardEnabled: true,
+            fgBoardChannelId: "777777777777777777",
+            fgBoardMessageIds: { message: "888888888888888888", voice: "999999999999999999" },
+            boardEmotesMessages: ["<:gold:111111111111111111>", "🔥"],
+            boardEmotesVoice: ["⭐"],
+          },
+        },
+      }),
+    );
+    const withOldBoards = new ConfigStore();
+    await withOldBoards.load();
+    assert.equal(withOldBoards.get(GUILD_ID).fgBoardMessageId, null);
+    assert.deepEqual(withOldBoards.get(GUILD_ID).boardEmotes, [
+      "<:gold:111111111111111111>",
+      "🔥",
+    ]);
+
+    // With an empty messages list, the voice list migrates instead.
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        guilds: {
+          [GUILD_ID]: {
+            protectedRoleIds: [],
+            allowedUserIds: [],
+            logChannelId: null,
+            boardEmotesMessages: [],
+            boardEmotesVoice: ["⭐"],
+          },
+        },
+      }),
+    );
+    const withOldVoiceEmotes = new ConfigStore();
+    await withOldVoiceEmotes.load();
+    assert.deepEqual(withOldVoiceEmotes.get(GUILD_ID).boardEmotes, ["⭐"]);
 
     // Old configs that still store fgAwardRoleId load without error,
     // and the award role is never granted or written back.
@@ -197,24 +245,19 @@ test("persists FG board settings and custom rank emotes", async () => {
       ...store.get(GUILD_ID),
       fgBoardEnabled: true,
       fgBoardChannelId: "777777777777777777",
-      fgBoardMessageIds: { message: "888888888888888888", voice: "999999999999999999" },
-      boardEmotesMessages: ["<:gold:111111111111111111>", "🔥"],
-      boardEmotesVoice: ["⭐"],
+      fgBoardMessageId: "888888888888888888",
+      boardEmotes: ["<:gold:111111111111111111>", "🔥"],
     });
 
     const reloaded = new ConfigStore();
     await reloaded.load();
     assert.equal(reloaded.get(GUILD_ID).fgBoardEnabled, true);
     assert.equal(reloaded.get(GUILD_ID).fgBoardChannelId, "777777777777777777");
-    assert.deepEqual(reloaded.get(GUILD_ID).fgBoardMessageIds, {
-      message: "888888888888888888",
-      voice: "999999999999999999",
-    });
-    assert.deepEqual(reloaded.get(GUILD_ID).boardEmotesMessages, [
+    assert.equal(reloaded.get(GUILD_ID).fgBoardMessageId, "888888888888888888");
+    assert.deepEqual(reloaded.get(GUILD_ID).boardEmotes, [
       "<:gold:111111111111111111>",
       "🔥",
     ]);
-    assert.deepEqual(reloaded.get(GUILD_ID).boardEmotesVoice, ["⭐"]);
   } finally {
     if (previousConfigPath === undefined) {
       delete process.env.WILD_CONFIG_PATH;

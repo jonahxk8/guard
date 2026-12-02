@@ -41,15 +41,18 @@ import { describeDiscordError } from "./reply.js";
  * existed load fine (a missing map counts as empty). Atomic
  * temp-file+rename saves, mode 0600, like ConfigStore.
  *
- * The boards: /fg me is a 14-day lookback, Statbot-style (server
- * ranks, 1d/7d/14d counts, top channels, text sparklines over the
- * last 14 days), while /fg top is Bleed-style: daily / weekly /
- * monthly crew leaderboards, top 10 by messages and by voice, with
- * rank badges and a reset line. A user's channel totals and server
- * ranks are per-person across all their FG roles (not role-scoped) — a
- * person has one message count, one top channel — while their rank
- * inside a crew and their displayed FG role stay tied to the crew
- * their activity credits (their main FG role).
+ * The boards: /fg me is a small paged personal card (one page per
+ * 1d / 7d / 14d window: messages, voice, server ranks for that
+ * window, rank in crew — no sparklines, no top channels, no
+ * Created/Joined dates), while /fg top is one Bleed-style combined
+ * leaderboard: "FG Leaderboard", top 10 crews by combined points
+ * (messages + voice), each row showing both numbers, with a plain
+ * "Reset in a day / week / month" footer line. A user's channel
+ * totals and server ranks are per-person across all their FG roles
+ * (not role-scoped) — a person has one message count, one top
+ * channel — while their rank inside a crew and their displayed FG
+ * role stay tied to the crew their activity credits (their main FG
+ * role).
  *
  * Accuracy: active VC sessions are persisted (start time + a
  * heartbeat every 60 seconds that re-checks the member still
@@ -238,6 +241,21 @@ export function formatCountCommas(value: number): string {
 /** Bleed-style voice time, number only with one decimal: "12.5" (the board row adds " hours"). */
 export function formatHoursOneDecimal(vcSeconds: number): string {
   return (vcSeconds / 3600).toFixed(1);
+}
+
+/**
+ * Compact voice hours for the minimalist display: at most 1
+ * decimal, trailing ".0" trimmed, short "h" unit — "0h", "2h",
+ * "12.5h". Display only: the store still keeps whole seconds,
+ * credited per minute on the 60s heartbeat.
+ */
+export function formatHoursCompact(vcSeconds: number): string {
+  return `${(vcSeconds / 3600).toFixed(1).replace(/\.0$/, "")}h`;
+}
+
+/** "1 message" / "29 messages" — comma-separated, correct singular/plural. */
+export function formatMessageCount(count: number): string {
+  return `${formatCountCommas(count)} ${count === 1 ? "message" : "messages"}`;
 }
 
 /**

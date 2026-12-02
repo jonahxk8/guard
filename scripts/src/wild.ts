@@ -30,6 +30,7 @@ import {
   refreshFgBoards,
 } from "./wild/fg-board.js";
 import { describeDiscordError } from "./wild/reply.js";
+import { handleGlobalButtonInteraction } from "./wild/button-router.js";
 import { getUnmanageableRoleIds, guardAuditLogEntry, sweepMissedGrants } from "./wild/role-guard.js";
 
 function log(message: string): void {
@@ -201,24 +202,13 @@ async function main(): Promise<void> {
 
   client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.isButton()) {
-      // Help and FG-share buttons are handled by the per-message
-      // collectors attached when those messages were sent — never
-      // answer them here, or the button would be handled twice.
-      // Anything else is a button this bot no longer owns (e.g. from
-      // an old message): answer it instead of leaving it to fail.
-      if (
-        interaction.customId.startsWith("wild-help:") ||
-        interaction.customId.startsWith("fg-share:") ||
-        interaction.customId.startsWith("fg-me:")
-      ) {
-        return;
-      }
-      await interaction
-        .reply({
-          embeds: [wildMessageEmbed("That button isn't available anymore.")],
-          ephemeral: true,
-        })
-        .catch(() => undefined);
+      // Buttons owned by a per-message collector are answered by
+      // that collector (see button-router.ts) — never here, or the
+      // click would be answered twice and the collector could no
+      // longer act on it. Anything else is a button this bot no
+      // longer owns (e.g. from an old message): the router answers
+      // it instead of leaving it to fail.
+      await handleGlobalButtonInteraction(interaction);
       return;
     }
     if (!interaction.isChatInputCommand()) {

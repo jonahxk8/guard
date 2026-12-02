@@ -151,6 +151,8 @@ test("persists FG base, sharers, and owner settings", async () => {
     assert.equal(legacy.get(GUILD_ID).fgBoardEnabled, false);
     assert.equal(legacy.get(GUILD_ID).fgBoardChannelId, null);
     assert.equal(legacy.get(GUILD_ID).fgBoardMessageId, null);
+    // Old configs without a board timeframe load as weekly.
+    assert.equal(legacy.get(GUILD_ID).fgBoardTimeframe, "weekly");
     assert.deepEqual(legacy.get(GUILD_ID).boardEmotes, []);
 
     // Old configs that still store the two board message ids and
@@ -246,6 +248,7 @@ test("persists FG board settings and custom rank emotes", async () => {
       fgBoardEnabled: true,
       fgBoardChannelId: "777777777777777777",
       fgBoardMessageId: "888888888888888888",
+      fgBoardTimeframe: "monthly",
       boardEmotes: ["<:gold:111111111111111111>", "🔥"],
     });
 
@@ -254,6 +257,7 @@ test("persists FG board settings and custom rank emotes", async () => {
     assert.equal(reloaded.get(GUILD_ID).fgBoardEnabled, true);
     assert.equal(reloaded.get(GUILD_ID).fgBoardChannelId, "777777777777777777");
     assert.equal(reloaded.get(GUILD_ID).fgBoardMessageId, "888888888888888888");
+    assert.equal(reloaded.get(GUILD_ID).fgBoardTimeframe, "monthly");
     assert.deepEqual(reloaded.get(GUILD_ID).boardEmotes, [
       "<:gold:111111111111111111>",
       "🔥",

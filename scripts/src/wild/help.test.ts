@@ -124,6 +124,7 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgBoardEnabled: false,
     fgBoardChannelId: null,
     fgBoardMessageId: null,
+    fgBoardTimeframe: "weekly",
     boardEmotes: [],
     fgMains: {},
     ...partial,
@@ -272,7 +273,7 @@ test("/help fg page 4 has vc off and the board commands, and a Prev button", () 
   assert.equal(result.page.title, "Help - FG (4/4)");
   assert.equal(result.page.fields.length, 4);
   assert.equal(result.page.fields[0].name, "`/fg vc off`");
-  assert.equal(result.page.fields[1].name, "`/fg board setup [#channel]`");
+  assert.equal(result.page.fields[1].name, "`/fg board setup [#channel] [timeframe]`");
   assert.equal(result.page.fields[2].name, "`/fg board off`");
   assert.equal(result.page.fields[3].name, "`/fg board emotes`");
   assert.deepEqual(
@@ -441,7 +442,7 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg vc setup [#category]`",
     "`/fg vc rotate`",
     "`/fg vc off`",
-    "`/fg board setup [#channel]`",
+    "`/fg board setup [#channel] [timeframe]`",
     "`/fg board off`",
     "`/fg board emotes`",
   ]);
@@ -466,7 +467,7 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg vc setup [#category]`",
     "`/fg vc rotate`",
     "`/fg vc off`",
-    "`/fg board setup [#channel]`",
+    "`/fg board setup [#channel] [timeframe]`",
     "`/fg board off`",
     "`/fg board emotes`",
   ]);

@@ -250,12 +250,16 @@ export interface FgBoardSetupResult {
   error?: string;
   channelId: string | null;
   messageId?: string;
+  /** The window the posted board shows. */
+  timeframe?: LeaderboardTimeframe;
 }
 
 /**
- * Post the daily board in a channel and store its id, turning the
- * 30-second refresh on. Re-running setup in another channel moves
- * the board: the old posted message is deleted best-effort, then a
+ * Post the board in a channel and store its id and timeframe,
+ * turning the 30-second refresh on. The timeframe defaults to
+ * weekly — the board the user asked for. Re-running setup in
+ * another channel, or with a different timeframe, moves the
+ * board: the old posted message is deleted best-effort, then a
  * fresh one is posted. A failed post stores nothing — the old
  * config stays as it was.
  */
@@ -264,6 +268,7 @@ export async function setupFgBoards(
   store: ConfigStore,
   activity: ActivityStore,
   channelId: string,
+  timeframe: LeaderboardTimeframe = "weekly",
   nowMs: number = Date.now(),
 ): Promise<FgBoardSetupResult> {
   const settings = store.get(guild.id);
@@ -293,7 +298,7 @@ export async function setupFgBoards(
     guild,
     activity,
     Object.keys(settings.fgRoles),
-    "daily",
+    timeframe,
     nowMs,
     settings.boardEmotes ?? [],
   );
@@ -308,8 +313,14 @@ export async function setupFgBoards(
       fgBoardEnabled: true,
       fgBoardChannelId: channel.id,
       fgBoardMessageId: postedMessage.id,
+      fgBoardTimeframe: timeframe,
     });
-    return { ok: true, channelId: channel.id, messageId: postedMessage.id };
+    return {
+      ok: true,
+      channelId: channel.id,
+      messageId: postedMessage.id,
+      timeframe,
+    };
   } catch (error) {
     logBoardWarning(
       `could not post the leaderboard in server ${guild.id}:`,
@@ -335,10 +346,12 @@ export async function disableFgBoards(
 }
 
 /**
- * Refresh one guild's posted board: edit the stored message with a
- * fresh daily board. A message deleted by hand is re-posted and the
- * new id stored. A missing/unpostable channel logs a warning and
- * keeps the config — the next refresh retries. Never throws.
+ * Refresh one guild's posted board: edit the stored message with
+ * a fresh board in the stored timeframe (weekly when nothing is
+ * stored — configs from before the timeframe existed). A message
+ * deleted by hand is re-posted and the new id stored. A
+ * missing/unpostable channel logs a warning and keeps the config
+ * — the next refresh retries. Never throws.
  */
 async function refreshOneGuild(
   guild: Guild,
@@ -360,7 +373,7 @@ async function refreshOneGuild(
     guild,
     activity,
     Object.keys(settings.fgRoles),
-    "daily",
+    settings.fgBoardTimeframe ?? "weekly",
     nowMs,
     settings.boardEmotes ?? [],
   );

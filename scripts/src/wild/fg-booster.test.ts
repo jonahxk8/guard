@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { deflateSync } from "node:zlib";
 import {
+  ButtonInteraction,
   ChatInputCommandInteraction,
   EmbedBuilder,
   ModalSubmitInteraction,
@@ -16,6 +17,7 @@ import {
   parseFgColor,
 } from "./fg-booster.js";
 import { ADMIN_ROLE_IDS } from "./authorization.js";
+import { handleGlobalButtonInteraction } from "./button-router.js";
 
 const GUILD_ID = "111111111111111111";
 const OWNER_ID = "999999999999999999";
@@ -121,6 +123,7 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgBoardEnabled: false,
     fgBoardChannelId: null,
     fgBoardMessageId: null,
+    fgBoardTimeframe: "weekly",
     boardEmotes: [],
     fgMains: {},
     ...partial,
@@ -4428,6 +4431,78 @@ test("/fg main switch No keeps the main", async () => {
   assert.equal(config.getSettings().fgMains[MEMBER_ID], FG_ROLE_ID);
 });
 
+test("/fg main Yes passes the global button handler, then the collector switches the main", async () => {
+  const config = createStore(mainSettings());
+  const { guild } = mainGuild();
+  const { interaction, replies, collector } = createInteraction({
+    action: "main",
+    strings: { name: "Other FG" },
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  // The button id comes from the reply itself, not a hardcoded
+  // string — if the prefix ever drifts, this fails the same way
+  // live would instead of passing against a stale id.
+  const row = replies[0].components?.[0]?.toJSON() as {
+    components?: Array<{ custom_id?: string }>;
+  };
+  const yesId = (row.components ?? [])
+    .map((button) => button.custom_id)
+    .find((id) => id === "fg-main:yes");
+  assert.equal(yesId, "fg-main:yes");
+  const yes = makeButton(yesId ?? "", MEMBER_ID);
+
+  // Live, the global InteractionCreate handler sees the click first:
+  // it must stay silent so the collector can still answer it. Before
+  // the fix it replied "That button isn't available anymore.", which
+  // acknowledged the interaction and left the collector unable to act.
+  assert.equal(
+    await handleGlobalButtonInteraction(
+      yes as unknown as ButtonInteraction,
+    ),
+    false,
+  );
+  assert.equal(yes.replies.length, 0);
+
+  // Then the collector handles the same click.
+  await collector.fireCollect(yes);
+  assert.match(buttonTextOf(yes), /Your main FG role is now Other FG/i);
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], SECOND_FG_ROLE_ID);
+});
+
+test("/fg main No passes the global button handler, then the collector keeps the main", async () => {
+  const config = createStore(mainSettings());
+  const { guild } = mainGuild();
+  const { interaction, replies, collector } = createInteraction({
+    action: "main",
+    strings: { name: "Other FG" },
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  const row = replies[0].components?.[0]?.toJSON() as {
+    components?: Array<{ custom_id?: string }>;
+  };
+  const noId = (row.components ?? [])
+    .map((button) => button.custom_id)
+    .find((id) => id === "fg-main:no");
+  assert.equal(noId, "fg-main:no");
+  const no = makeButton(noId ?? "", MEMBER_ID);
+
+  assert.equal(
+    await handleGlobalButtonInteraction(
+      no as unknown as ButtonInteraction,
+    ),
+    false,
+  );
+  assert.equal(no.replies.length, 0);
+
+  await collector.fireCollect(no);
+  assert.match(buttonTextOf(no), /Nothing changed.*still My FG/i);
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], FG_ROLE_ID);
+});
+
 test("/fg main switch timeout keeps the main", async () => {
   const config = createStore(mainSettings());
   const { guild } = mainGuild();
@@ -5046,8 +5121,71 @@ test("/fg board setup posts one board, stores its id, and confirms", async () =>
   assert.equal(settings.fgBoardEnabled, true);
   assert.equal(settings.fgBoardChannelId, BOARD_CHANNEL_ID);
   assert.equal(settings.fgBoardMessageId, posted[0].id);
-  // The posted message is the daily board.
+  // No timeframe on setup defaults to weekly.
+  assert.equal(settings.fgBoardTimeframe, "weekly");
+  assert.equal((posted[0].embeds as EmbedBuilder[])[0].toJSON().footer?.text, "Reset in a week");
+  // The posted message is the weekly board.
   assert.equal((posted[0].embeds as EmbedBuilder[])[0].toJSON().title, "FG Leaderboard");
+});
+
+test("/fg board setup with an explicit timeframe stores and posts that window", async () => {
+  const { channel, posted } = makePostableChannel(BOARD_CHANNEL_ID, "leaderboards");
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild } = createGuild({
+    memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] },
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    channels: [channel as never],
+  });
+  const { interaction, editReplies } = createInteraction({
+    group: "board",
+    action: "setup",
+    isAdmin: true,
+    channels: { channel: BOARD_CHANNEL_ID },
+    strings: { timeframe: "monthly" },
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
+  assert.equal(posted.length, 1);
+  assert.equal(config.getSettings().fgBoardTimeframe, "monthly");
+  assert.equal((posted[0].embeds as EmbedBuilder[])[0].toJSON().footer?.text, "Reset in a month");
+  assert.match(replyTextOf(editReplies[0]), /monthly/);
+});
+
+test("/fg board setup with no timeframe keeps the stored one", async () => {
+  const { channel, posted } = makePostableChannel(BOARD_CHANNEL_ID, "leaderboards");
+  const second = makePostableChannel(BOARD_CHANNEL_B_ID, "boards-2");
+  const config = createStore(makeSettings());
+  const { guild } = createGuild({
+    memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] },
+    channels: [channel as never, second.channel as never],
+  });
+  const activity = new ActivityStore(null);
+  const setupDaily = createInteraction({
+    group: "board",
+    action: "setup",
+    isAdmin: true,
+    channels: { channel: BOARD_CHANNEL_ID },
+    strings: { timeframe: "daily" },
+  });
+  await handleFgCommand(withGuild(guild, setupDaily.interaction), config.store, activity);
+  assert.equal(config.getSettings().fgBoardTimeframe, "daily");
+  const setupAgain = createInteraction({
+    group: "board",
+    action: "setup",
+    isAdmin: true,
+    channels: { channel: BOARD_CHANNEL_B_ID },
+  });
+  await handleFgCommand(withGuild(guild, setupAgain.interaction), config.store, activity);
+  assert.equal(config.getSettings().fgBoardTimeframe, "daily");
+  assert.equal(
+    (second.posted[0].embeds as EmbedBuilder[])[0].toJSON().footer?.text,
+    "Reset in a day",
+  );
+  assert.equal(posted.length, 1);
 });
 
 test("/fg board setup with no channel posts in the current channel", async () => {

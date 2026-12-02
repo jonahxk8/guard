@@ -229,7 +229,7 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
 - `/fg vc off` / `,fg vc off` — stop the weekly FG voice channel
   rotation. Existing voice channels are left in place (owner, staff
   admin, or Manage Server).
-- `/fg board setup [#channel]` / `,fg board setup [#channel]` — post the daily FG leaderboard as one public message in a channel (or this channel), and refresh it every 30 seconds (owner, staff admin, or Manage Server). Re-running setup in another channel moves the board. See "FG leaderboards" below.
+- `/fg board setup [#channel] [timeframe]` / `,fg board setup [#channel] [timeframe]` — post the FG leaderboard as one public message in a channel (or this channel), weekly by default, and refresh it every 30 seconds (owner, staff admin, or Manage Server). An optional timeframe switches the window — daily, weekly, or monthly; re-running setup with no timeframe keeps the stored one. Re-running setup in another channel moves the board. See "FG leaderboards" below.
 - `/fg board off` / `,fg board off` — stop auto-updating the posted leaderboard. The posted message is left in place (owner, staff admin, or Manage Server).
 - `/fg board emotes` — set custom rank emotes for the leaderboard, via a pop-up form: one emoji per line, 1st to 10th place, blank line = the default badge for that rank. An empty form resets the board to the defaults. A custom emoji must come from a server Wild is in, otherwise it renders as broken text. Slash only — `,fg board emotes` just tells you to use the slash command, because a prefix message cannot open a pop-up form (owner, staff admin, or Manage Server).
 - `/blacklist add @user @role` / `,blacklist add @user @role` —
@@ -575,19 +575,24 @@ On demand: `/fg top [timeframe]` (slash) or `,fg top [word]`
 everyone. The reply does not auto-refresh; run it again for fresh
 numbers.
 
-Auto-posted: `/fg board setup [#channel]` posts the daily board as
+Auto-posted: `/fg board setup [#channel] [timeframe]` posts the board as
 one public message in a channel (or the current channel when none is
 given) and refreshes it every 30 seconds, editing the posted message
 in place — one edit per guild per 30s, far under Discord's rate
-limits. Re-running setup in another channel moves the board (the old
-message is deleted first). `/fg board off` stops the refresh and
+limits. The board shows the stored window — weekly by default; an
+optional timeframe on setup switches it (daily, weekly, or monthly),
+and re-running setup with no timeframe keeps the stored one. Configs
+from before the timeframe existed are treated as weekly: the live
+board becomes the weekly board on the next refresh after redeploy,
+reusing the stored message id — no re-setup needed. Re-running setup
+in another channel, or with a different timeframe, moves the board
+(the old message is deleted first). `/fg board off` stops the refresh and
 leaves the posted message in place. If a posted message is deleted by
 hand, the next refresh re-posts it and stores the new id. If the
 channel is gone or the bot cannot send there, the bot logs a `[wild]`
 warning and keeps the config — it never crashes and never deletes
 the config. A Railway restart resumes the refresh from the stored
-channel + message id. The auto-posted board always shows the daily
-window. Old configs stored two board message ids — those are
+channel + message id. Old configs stored two board message ids — those are
 ignored; the refresh re-posts a single board message.
 
 Custom rank emotes: `/fg board emotes` (slash only, admin-gated like

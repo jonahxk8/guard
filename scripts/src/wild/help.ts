@@ -565,11 +565,11 @@ const FG_ENTRIES: HelpEntry[] = [
   },
   {
     key: "fg board setup",
-    slash: "/fg board setup [#channel]",
-    prefix: ",fg board setup [#channel]",
-    purpose: "Post the daily FG leaderboard in a channel",
-    example: "/fg board setup #leaderboards",
-    examplePrefix: ",fg board setup #leaderboards",
+    slash: "/fg board setup [#channel] [timeframe]",
+    prefix: ",fg board setup [#channel] [timeframe]",
+    purpose: "Post the FG leaderboard in a channel (weekly by default)",
+    example: "/fg board setup #leaderboards weekly",
+    examplePrefix: ",fg board setup #leaderboards weekly",
     gate: "manageServer",
   },
   {

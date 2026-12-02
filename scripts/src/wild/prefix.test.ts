@@ -35,6 +35,7 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgBoardEnabled: false,
     fgBoardChannelId: null,
     fgBoardMessageId: null,
+    fgBoardTimeframe: "weekly",
     boardEmotes: [],
     fgMains: {},
     ...partial,
@@ -1751,7 +1752,26 @@ test("parsePrefixMessage accepts ,fg board setup/off/emotes", () => {
   if (setupChannel && !("error" in setupChannel)) {
     assert.equal(setupChannel.args.subcommand, "setup");
     assert.equal(setupChannel.args.channels.channel, "555555555555555555");
+    assert.equal(setupChannel.args.strings.timeframe, undefined);
   }
+  const setupWeekly = parsePrefixMessage(",fg board setup weekly");
+  assert.ok(setupWeekly && !("error" in setupWeekly));
+  if (setupWeekly && !("error" in setupWeekly)) {
+    assert.equal(setupWeekly.args.subcommand, "setup");
+    assert.equal(setupWeekly.args.channels.channel, undefined);
+    assert.equal(setupWeekly.args.strings.timeframe, "weekly");
+  }
+  const setupChannelMonthly = parsePrefixMessage(",fg board setup <#555555555555555555> monthly");
+  assert.ok(setupChannelMonthly && !("error" in setupChannelMonthly));
+  if (setupChannelMonthly && !("error" in setupChannelMonthly)) {
+    assert.equal(setupChannelMonthly.args.subcommand, "setup");
+    assert.equal(setupChannelMonthly.args.channels.channel, "555555555555555555");
+    assert.equal(setupChannelMonthly.args.strings.timeframe, "monthly");
+  }
+  const setupBadWord = parsePrefixMessage(",fg board setup <#555555555555555555> bogus");
+  assert.ok(setupBadWord && "error" in setupBadWord);
+  const setupTwoWords = parsePrefixMessage(",fg board setup weekly daily");
+  assert.ok(setupTwoWords && "error" in setupTwoWords);
   const off = parsePrefixMessage(",fg board off");
   assert.ok(off && !("error" in off));
   if (off && !("error" in off)) {

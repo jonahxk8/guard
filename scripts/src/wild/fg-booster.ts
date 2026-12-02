@@ -112,8 +112,9 @@ import {
  * shows one combined daily / weekly / monthly crew board ("FG
  * Leaderboard", top 10 by combined messages + voice score, each
  * row showing both numbers, rank badges, plain "Reset in a day /
- * week / month" footer), and /fg board setup posts that one daily
- * board in a channel where it refreshes every 30 seconds. Admins
+ * week / month" footer), and /fg board setup posts that one board
+ * in a channel where it refreshes every 30 seconds — weekly by
+ * default, switchable with a timeframe on setup. Admins
  * can set custom rank emotes with /fg board emotes (one list for
  * the one board; a modal, slash only — the prefix version just
  * says to use the slash command). /fg me is a small paged
@@ -474,12 +475,22 @@ export const fgCommand = new SlashCommandBuilder()
       .addSubcommand((command) =>
         command
           .setName("setup")
-          .setDescription("Post the daily FG leaderboards in a channel")
+          .setDescription("Post the FG leaderboards in a channel")
           .addChannelOption((option) =>
             option
               .setName("channel")
               .setDescription("Channel for the leaderboards (default: this channel)")
               .addChannelTypes(ChannelType.GuildText),
+          )
+          .addStringOption((option) =>
+            option
+              .setName("timeframe")
+              .setDescription("Which window the posted board shows (default: weekly)")
+              .addChoices(
+                { name: "Daily", value: "daily" },
+                { name: "Weekly", value: "weekly" },
+                { name: "Monthly", value: "monthly" },
+              ),
           ),
       )
       .addSubcommand((command) =>
@@ -3126,17 +3137,20 @@ export async function handleBoardEmotesSubmit(
 }
 
 /**
- * /fg board setup [#channel] / /fg board off — the auto-posted
- * leaderboard (Bleed's automation, minimal version: daily only,
- * one message). Admin-gated exactly like /fg base: owner, staff
- * admin role, or literal Manage Server. Unauthorised callers are
- * silently ignored. Setup posts the daily board as one public
- * message in the given channel (or this channel), stores its id,
- * and turns the 30-second refresh on; re-running setup in another
- * channel moves the board. Off stops the refresh and leaves the
- * posted message in place. Posting can take longer than Discord's
- * 3-second slash window — defer first (slash), reply by edit. The
- * prefix fake has no deferReply, so this is a no-op there.
+ * /fg board setup [#channel] [timeframe] / /fg board off — the
+ * auto-posted leaderboard (Bleed's automation, minimal version:
+ * one message, weekly by default). Admin-gated exactly like /fg
+ * base: owner, staff admin role, or literal Manage Server.
+ * Unauthorised callers are silently ignored. Setup posts the board
+ * as one public message in the given channel (or this channel),
+ * stores its id and timeframe, and turns the 30-second refresh
+ * on; re-running setup in another channel, or with a different
+ * timeframe, moves the board. No timeframe on re-setup keeps the
+ * stored one (weekly when nothing is stored). Off stops the
+ * refresh and leaves the posted message in place. Posting can take
+ * longer than Discord's 3-second slash window — defer first
+ * (slash), reply by edit. The prefix fake has no deferReply, so
+ * this is a no-op there.
  */
 async function handleBoardCommand(
   interaction: ChatInputCommandInteraction,
@@ -3191,13 +3205,26 @@ async function handleBoardCommand(
       await boardReply("Pick a channel: /fg board setup #channel.", true);
       return;
     }
-    const result = await setupFgBoards(guild, store, activity, channelId);
+    // No timeframe on the command keeps the stored one — weekly
+    // when nothing is stored (configs from before the timeframe
+    // existed, and the user's live board, all become weekly).
+    const settings = store.get(guild.id);
+    const timeframe = (interaction.options.getString("timeframe") ??
+      settings.fgBoardTimeframe ??
+      "weekly") as LeaderboardTimeframe;
+    const result = await setupFgBoards(
+      guild,
+      store,
+      activity,
+      channelId,
+      timeframe,
+    );
     if (!result.ok) {
       await boardReply(result.error ?? "Setup couldn't run.", true);
       return;
     }
     await boardReply(
-      `FG leaderboard posted in <#${result.channelId}> — refreshing every 30 seconds.`,
+      `FG leaderboard posted in <#${result.channelId}> — ${timeframe}, refreshing every 30 seconds.`,
       false,
     );
     return;

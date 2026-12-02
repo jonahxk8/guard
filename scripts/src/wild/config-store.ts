@@ -1,5 +1,6 @@
 import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { LeaderboardTimeframe } from "./activity.js";
 
 export interface GuildSettings {
   protectedRoleIds: string[];
@@ -50,12 +51,13 @@ export interface GuildSettings {
   /** When the FG VC rotation last ran (ms since epoch). Null = never. */
   fgVcLastRotationMs: number | null;
   /**
-   * Auto-posted FG leaderboard (Bleed-style, daily only): whether
-   * the 30-second refresh is on, which channel the board lives in,
-   * and the posted message id (one message). The message is left in
-   * place when the board is turned off, and re-posted when it was
-   * deleted by hand. Old configs stored two ids
-   * (fgBoardMessageIds { message, voice }) — those are ignored;
+   * Auto-posted FG leaderboard (Bleed-style): whether the 30-second
+   * refresh is on, which channel the board lives in, the posted
+   * message id (one message), and which window it shows — weekly
+   * by default (configs without the field are treated as weekly).
+   * The message is left in place when the board is turned off, and
+   * re-posted when it was deleted by hand. Old configs stored two
+   * ids (fgBoardMessageIds { message, voice }) — those are ignored;
    * the refresh re-posts a single board message.
    */
   fgBoardEnabled: boolean;
@@ -63,6 +65,8 @@ export interface GuildSettings {
   fgBoardChannelId: string | null;
   /** Posted board message id. Null = not posted yet. */
   fgBoardMessageId: string | null;
+  /** Which window the auto-posted board shows. Weekly by default. */
+  fgBoardTimeframe: LeaderboardTimeframe;
   /**
    * Custom rank emotes for the auto-posted board and /fg top, one
    * string per rank (1st–10th). Empty string = the Unicode default
@@ -111,6 +115,7 @@ const emptySettings = (): GuildSettings => ({
   fgBoardEnabled: false,
   fgBoardChannelId: null,
   fgBoardMessageId: null,
+  fgBoardTimeframe: "weekly",
   boardEmotes: [],
 });
 
@@ -179,6 +184,22 @@ function parseFgBoardMessageId(
   guildId: string,
 ): string | null {
   return parseOptionalSnowflake(value, "fgBoardMessageId", guildId);
+}
+
+/**
+ * Which window the auto-posted board shows. Undefined = weekly:
+ * configs from before the timeframe existed, and fresh configs,
+ * both show the weekly board. Anything else is invalid config.
+ */
+function parseBoardTimeframe(
+  value: unknown,
+  guildId: string,
+): LeaderboardTimeframe {
+  if (value === undefined) return "weekly";
+  if (value === "daily" || value === "weekly" || value === "monthly") {
+    return value;
+  }
+  throw new Error(`fgBoardTimeframe for server ${guildId} is invalid.`);
 }
 
 /**
@@ -444,6 +465,10 @@ function parseSettings(value: unknown, guildId: string): GuildSettings {
       candidate.fgBoardMessageId,
       guildId,
     ),
+    fgBoardTimeframe: parseBoardTimeframe(
+      candidate.fgBoardTimeframe,
+      guildId,
+    ),
     boardEmotes: parseBoardEmotes(candidate, guildId),
   };
 }
@@ -565,6 +590,7 @@ export class ConfigStore {
           fgBoardEnabled: current.fgBoardEnabled ?? false,
           fgBoardChannelId: current.fgBoardChannelId ?? null,
           fgBoardMessageId: current.fgBoardMessageId ?? null,
+          fgBoardTimeframe: current.fgBoardTimeframe ?? "weekly",
           boardEmotes: [...(current.boardEmotes ?? [])],
         }
       : emptySettings();
@@ -613,6 +639,7 @@ export class ConfigStore {
       fgBoardEnabled: next.fgBoardEnabled ?? false,
       fgBoardChannelId: next.fgBoardChannelId ?? null,
       fgBoardMessageId: next.fgBoardMessageId ?? null,
+      fgBoardTimeframe: next.fgBoardTimeframe ?? "weekly",
       boardEmotes: [...(next.boardEmotes ?? [])],
     });
 

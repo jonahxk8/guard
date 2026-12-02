@@ -57,6 +57,7 @@ function makeSettings(access: FgRoleAccess): GuildSettings {
     fgBoardEnabled: false,
     fgBoardChannelId: null,
     fgBoardMessageId: null,
+    fgBoardTimeframe: "weekly",
     boardEmotes: [],
     fgMains: {},
   };

@@ -66,6 +66,7 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgBoardEnabled: false,
     fgBoardChannelId: null,
     fgBoardMessageId: null,
+    fgBoardTimeframe: "weekly",
     boardEmotes: [],
     fgMains: {},
     ...partial,

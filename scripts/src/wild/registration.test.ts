@@ -236,9 +236,14 @@ test("slash registration has the expected options", () => {
   assert.deepEqual(groupOptionNames(fgCommand, "vc", "rotate"), []);
   assert.deepEqual(groupOptionNames(fgCommand, "vc", "off"), []);
   // /fg board setup takes an optional channel (none means this
-  // channel); /fg board off takes no arguments; /fg board emotes
-  // takes no arguments (one list for the one board).
-  assert.deepEqual(groupOptionNames(fgCommand, "board", "setup"), ["channel"]);
+  // channel) and an optional timeframe (none keeps the stored one,
+  // weekly when nothing is stored); /fg board off takes no
+  // arguments; /fg board emotes takes no arguments (one list for
+  // the one board).
+  assert.deepEqual(groupOptionNames(fgCommand, "board", "setup"), [
+    "channel",
+    "timeframe",
+  ]);
   assert.deepEqual(groupOptionNames(fgCommand, "board", "off"), []);
   assert.deepEqual(groupOptionNames(fgCommand, "board", "emotes"), []);
 });

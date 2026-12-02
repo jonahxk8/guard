@@ -50,6 +50,7 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgBoardEnabled: false,
     fgBoardChannelId: null,
     fgBoardMessageId: null,
+    fgBoardTimeframe: "weekly",
     boardEmotes: [],
     fgMains: {},
     ...partial,
@@ -75,7 +76,7 @@ function createStore(initialSettings: GuildSettings = makeSettings()) {
 
 interface BoardPostedMessage {
   id: string;
-  embeds: Array<{ toJSON: () => { title?: string; description?: string } }>;
+  embeds: Array<{ toJSON: () => { title?: string; description?: string; footer?: { text?: string } } }>;
   deleted: boolean;
   edits: Array<Record<string, unknown>>;
   edit: (options: Record<string, unknown>) => Promise<BoardPostedMessage>;
@@ -338,20 +339,41 @@ test("buildLeaderboardEmbed renders the single custom emote list, defaults other
 // setup / off
 // ---------------------------------------------------------------------------
 
-test("setupFgBoards posts one daily board and stores its id", async () => {
+test("setupFgBoards posts one weekly board by default and stores its id + timeframe", async () => {
   const { channel, posted } = makePostableChannel(CHANNEL_ID, "leaderboards");
   const config = createStore(makeSettings());
   const guild = makeGuild([channel as unknown as Record<string, unknown>]);
-  const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_ID, NOON_TODAY);
+  const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_ID, "weekly", NOON_TODAY);
   assert.equal(result.ok, true);
   assert.equal(result.channelId, CHANNEL_ID);
+  assert.equal(result.timeframe, "weekly");
   assert.equal(posted.length, 1);
   assert.equal(posted[0].embeds[0].toJSON().title, "FG Leaderboard");
+  assert.equal(posted[0].embeds[0].toJSON().footer?.text, "Reset in a week");
   assert.equal(result.messageId, posted[0].id);
   const settings = config.getSettings();
   assert.equal(settings.fgBoardEnabled, true);
   assert.equal(settings.fgBoardChannelId, CHANNEL_ID);
   assert.equal(settings.fgBoardMessageId, posted[0].id);
+  assert.equal(settings.fgBoardTimeframe, "weekly");
+});
+
+test("setupFgBoards with an explicit timeframe stores and posts that window", async () => {
+  const { channel, posted } = makePostableChannel(CHANNEL_ID, "leaderboards");
+  const config = createStore(makeSettings());
+  const guild = makeGuild([channel as unknown as Record<string, unknown>]);
+  const daily = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_ID, "daily", NOON_TODAY);
+  assert.equal(daily.ok, true);
+  assert.equal(daily.timeframe, "daily");
+  assert.equal(posted[0].embeds[0].toJSON().footer?.text, "Reset in a day");
+  assert.equal(config.getSettings().fgBoardTimeframe, "daily");
+  const monthly = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_ID, "monthly", NOON_TODAY);
+  assert.equal(monthly.ok, true);
+  assert.equal(monthly.timeframe, "monthly");
+  assert.equal(posted[1].embeds[0].toJSON().footer?.text, "Reset in a month");
+  assert.equal(config.getSettings().fgBoardTimeframe, "monthly");
+  // Re-posting with a new timeframe deleted the old board message.
+  assert.equal(posted[0].deleted, true);
 });
 
 test("setupFgBoards in an unpostable channel fails and stores nothing", async () => {
@@ -364,7 +386,7 @@ test("setupFgBoards in an unpostable channel fails and stores nothing", async ()
   };
   const config = createStore(makeSettings());
   const guild = makeGuild([broken as unknown as Record<string, unknown>]);
-  const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_ID, NOON_TODAY);
+  const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_ID, "weekly", NOON_TODAY);
   assert.equal(result.ok, false);
   assert.match(result.error ?? "", /Couldn't post the leaderboard/);
   assert.equal(config.getSettings().fgBoardEnabled, false);
@@ -375,7 +397,7 @@ test("setupFgBoards in an unpostable channel fails and stores nothing", async ()
 test("setupFgBoards in a missing channel fails and stores nothing", async () => {
   const config = createStore(makeSettings());
   const guild = makeGuild([]);
-  const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_ID, NOON_TODAY);
+  const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_ID, "weekly", NOON_TODAY);
   assert.equal(result.ok, false);
   assert.equal(config.getSettings().fgBoardEnabled, false);
 });
@@ -389,10 +411,10 @@ test("re-running setup in another channel deletes the old board and posts a fres
     second.channel as unknown as Record<string, unknown>,
   ]);
   const activity = new ActivityStore(null);
-  const firstResult = await setupFgBoards(guild, config.store, activity, CHANNEL_ID, NOON_TODAY);
+  const firstResult = await setupFgBoards(guild, config.store, activity, CHANNEL_ID, "weekly", NOON_TODAY);
   assert.equal(firstResult.ok, true);
   assert.equal(first.posted.length, 1);
-  const secondResult = await setupFgBoards(guild, config.store, activity, CHANNEL_B_ID, NOON_TODAY);
+  const secondResult = await setupFgBoards(guild, config.store, activity, CHANNEL_B_ID, "weekly", NOON_TODAY);
   assert.equal(secondResult.ok, true);
   assert.equal(second.posted.length, 1);
   assert.equal(first.posted.every((message) => message.deleted), true);
@@ -412,7 +434,7 @@ test("re-running setup when the old channel is gone still posts a fresh board", 
   );
   // The old channel is gone from the cache; only the new one exists.
   const guild = makeGuild([second.channel as unknown as Record<string, unknown>]);
-  const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_B_ID, NOON_TODAY);
+  const result = await setupFgBoards(guild, config.store, new ActivityStore(null), CHANNEL_B_ID, "weekly", NOON_TODAY);
   assert.equal(result.ok, true);
   assert.equal(second.posted.length, 1);
   assert.equal(first.posted.length, 0);
@@ -453,16 +475,36 @@ test("refreshFgBoards edits the one posted message with a fresh board", async ()
   );
   const guild = makeGuild([channel as unknown as Record<string, unknown>]);
   const activity = new ActivityStore(null);
-  await setupFgBoards(guild, config.store, activity, CHANNEL_ID, NOON_TODAY);
+  await setupFgBoards(guild, config.store, activity, CHANNEL_ID, "weekly", NOON_TODAY);
   activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, "board-refresh-1", "1");
   await refreshFgBoards(makeClient([guild]), config.store, activity, NOON_TODAY);
   assert.equal(posted.length, 1);
   assert.equal(posted[0].edits.length, 1);
-  const edited = posted[0].edits[0].embeds as Array<{ toJSON: () => { description?: string; title?: string } }>;
+  const edited = posted[0].edits[0].embeds as Array<{ toJSON: () => { description?: string; title?: string; footer?: { text?: string } } }>;
   assert.equal(edited[0].toJSON().title, "FG Leaderboard");
+  assert.equal(edited[0].toJSON().footer?.text, "Reset in a week");
   assert.match(edited[0].toJSON().description ?? "", /\*\*1\*\* msg · \*\*0h\*\*/);
   // Id is unchanged: the message was edited, not re-posted.
   assert.equal(config.getSettings().fgBoardMessageId, posted[0].id);
+});
+
+test("refreshFgBoards renders the stored timeframe, not always weekly", async () => {
+  const { channel, posted } = makePostableChannel(CHANNEL_ID, "leaderboards");
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const guild = makeGuild([channel as unknown as Record<string, unknown>]);
+  const activity = new ActivityStore(null);
+  await setupFgBoards(guild, config.store, activity, CHANNEL_ID, "daily", NOON_TODAY);
+  await refreshFgBoards(makeClient([guild]), config.store, activity, NOON_TODAY);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].edits.length, 1);
+  const edited = posted[0].edits[0].embeds as Array<{ toJSON: () => { footer?: { text?: string } } }>;
+  assert.equal(edited[0].toJSON().footer?.text, "Reset in a day");
+  assert.equal(config.getSettings().fgBoardTimeframe, "daily");
 });
 
 test("refreshFgBoards re-posts a message deleted by hand and stores the new id", async () => {
@@ -470,7 +512,7 @@ test("refreshFgBoards re-posts a message deleted by hand and stores the new id",
   const config = createStore(makeSettings());
   const guild = makeGuild([channel as unknown as Record<string, unknown>]);
   const activity = new ActivityStore(null);
-  await setupFgBoards(guild, config.store, activity, CHANNEL_ID, NOON_TODAY);
+  await setupFgBoards(guild, config.store, activity, CHANNEL_ID, "weekly", NOON_TODAY);
   const oldMessageId = posted[0].id;
   await posted[0].delete();
   const { errors, restore } = captureConsoleError();

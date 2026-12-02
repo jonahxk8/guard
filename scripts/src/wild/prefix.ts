@@ -422,17 +422,34 @@ function parseFgPrefix(
         return { command: "fg", args };
       }
       if (boardAction === "setup") {
-        // ,fg board setup [#channel] — the channel is optional.
-        if (tail[2] !== undefined) {
+        // ,fg board setup [#channel] [daily|weekly|monthly] — both
+        // optional, in that order. No timeframe keeps the stored
+        // one (weekly when nothing is stored).
+        if (tail[3] !== undefined) {
           return usage("Use ,help fg to see FG commands.");
         }
+        const isTimeframeWord = (
+          word: string | undefined,
+        ): word is "daily" | "weekly" | "monthly" =>
+          word === "daily" || word === "weekly" || word === "monthly";
         const channelId = parseChannelToken(tail[1]);
+        let timeframe: "daily" | "weekly" | "monthly" | undefined;
         if (tail[1] !== undefined && !channelId) {
-          return usage("Usage: ,fg board setup [#channel]");
+          if (!isTimeframeWord(tail[1].toLowerCase())) {
+            return usage("Usage: ,fg board setup [#channel] [daily|weekly|monthly]");
+          }
+          timeframe = tail[1].toLowerCase() as "daily" | "weekly" | "monthly";
+        }
+        if (tail[2] !== undefined) {
+          if (!channelId || !isTimeframeWord(tail[2].toLowerCase())) {
+            return usage("Usage: ,fg board setup [#channel] [daily|weekly|monthly]");
+          }
+          timeframe = tail[2].toLowerCase() as "daily" | "weekly" | "monthly";
         }
         args.subcommandGroup = "board";
         args.subcommand = "setup";
         if (channelId) args.channels.channel = channelId;
+        if (timeframe) args.strings.timeframe = timeframe;
         return { command: "fg", args };
       }
       if (boardAction === "emotes") {

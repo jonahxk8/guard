@@ -177,15 +177,6 @@ export function rangeDates(endMs: number, dayCount: number): string[] {
   return dates;
 }
 
-/** "45 min", "2h 10m", "3h" — VC time for display. */
-export function formatVcDuration(totalSeconds: number): string {
-  const minutes = Math.floor(totalSeconds / 60);
-  if (minutes < 60) return `${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return rest === 0 ? `${hours}h` : `${hours}h ${rest}m`;
-}
-
 /** Bleed-style leaderboard windows (all UTC days, like the buckets). */
 export type LeaderboardTimeframe = "daily" | "weekly" | "monthly";
 
@@ -213,34 +204,9 @@ export function datesForTimeframe(
   return rangeDates(nowMs, dayCount);
 }
 
-/**
- * Unix ms when the current Bleed-style window ends — the reset
- * moment the board footer counts down to: next UTC midnight (daily),
- * next Monday 00:00 UTC (weekly), or the 1st of next month 00:00 UTC
- * (monthly).
- */
-export function timeframeResetMs(
-  nowMs: number,
-  timeframe: LeaderboardTimeframe,
-): number {
-  const todayStart = utcDayStart(nowMs);
-  if (timeframe === "daily") return todayStart + DAY_MS;
-  if (timeframe === "weekly") {
-    const daysSinceMonday = (new Date(todayStart).getUTCDay() + 6) % 7;
-    return todayStart - daysSinceMonday * DAY_MS + 7 * DAY_MS;
-  }
-  const date = new Date(todayStart);
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
-}
-
 /** "1,510" — Bleed-style counts use comma separators, not k-suffixes. */
 export function formatCountCommas(value: number): string {
   return value.toLocaleString("en-US");
-}
-
-/** Bleed-style voice time, number only with one decimal: "12.5" (the board row adds " hours"). */
-export function formatHoursOneDecimal(vcSeconds: number): string {
-  return (vcSeconds / 3600).toFixed(1);
 }
 
 /**
@@ -281,69 +247,6 @@ export const RANK_BADGES = [
   "9️⃣",
   "🔟",
 ];
-
-/**
- * Statbot-style count: plain below 1000, then "1.51k" for 1510,
- * "1.5k" for 1500, "3.34k" for 3340, "1M" past a million.
- * Trailing zeroes are trimmed, so 1000 is "1k", not "1.00k".
- */
-export function formatCount(value: number): string {
-  const trim = (n: number): string => n.toFixed(2).replace(/\.?0+$/, "");
-  if (value < 1000) return `${value}`;
-  if (value < 1_000_000) return `${trim(value / 1000)}k`;
-  return `${trim(value / 1_000_000)}M`;
-}
-
-/** Statbot-style voice time: "6.05 hours", always two decimals. */
-export function formatHours(vcSeconds: number): string {
-  return `${(vcSeconds / 3600).toFixed(2)} hours`;
-}
-
-const MONTH_NAMES = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December",
-];
-
-/** "October 7, 2020" — UTC, so the date never shifts with the host. */
-export function formatStatbotDate(date: Date): string {
-  return `${MONTH_NAMES[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()}`;
-}
-
-/** Block characters for the text sparklines, lowest to highest. */
-export const SPARKLINE_BLOCKS = "▁▂▃▄▅▆▇█";
-
-/**
- * One block character per value, oldest day left, newest right,
- * scaled so the largest value is █. All-zero data is a flat ▁ line,
- * never an error. This is the boards' stand-in for Statbot's drawn
- * line chart — Discord embeds cannot draw a chart image.
- */
-export function sparkline(values: number[]): string {
-  if (values.length === 0) return "";
-  const max = Math.max(...values);
-  if (max <= 0) return SPARKLINE_BLOCKS[0].repeat(values.length);
-  return values
-    .map(
-      (value) =>
-        SPARKLINE_BLOCKS[
-          Math.min(
-            SPARKLINE_BLOCKS.length - 1,
-            Math.round((value / max) * (SPARKLINE_BLOCKS.length - 1)),
-          )
-        ],
-    )
-    .join("");
-}
 
 function emptyGuildActivity(): GuildActivity {
   return { days: {}, seenMessageIds: [], sessions: {} };
@@ -780,15 +683,19 @@ export class ActivityStore {
     return { messages, vcSeconds, points: pointsFor(messages, vcSeconds) };
   }
 
-  /** Every user's all-time points for a role, highest first. */
+  /**
+   * Every user's points for a role over the given dates (null = all
+   * time), highest first.
+   */
   private userPointsForRole(
     guildId: string,
     roleId: string,
+    dates: string[] | null = null,
   ): Array<{ userId: string; points: number }> {
     const byUser = this.data.guilds[guildId]?.days[roleId] ?? {};
     return Object.entries(byUser)
       .map(([userId, days]) => {
-        const { messages, vcSeconds } = this.sumDays(days, null);
+        const { messages, vcSeconds } = this.sumDays(days, dates);
         return { userId, points: pointsFor(messages, vcSeconds) };
       })
       .filter((entry) => entry.points > 0)
@@ -796,16 +703,18 @@ export class ActivityStore {
   }
 
   /**
-   * Rank inside a crew by all-time total points (competition ranking:
-   * equal scores share a rank). Null when the user has no activity
-   * for the role — they are not ranked yet.
+   * Rank inside a crew by total points over the given dates
+   * (null = all time; competition ranking: equal scores share a
+   * rank). Null when the user has no activity for the role in the
+   * window — they are not ranked yet.
    */
   getCrewRank(
     guildId: string,
     roleId: string,
     userId: string,
+    dates: string[] | null = null,
   ): { rank: number; of: number } | null {
-    const ranked = this.userPointsForRole(guildId, roleId);
+    const ranked = this.userPointsForRole(guildId, roleId, dates);
     const mine = ranked.find((entry) => entry.userId === userId);
     if (!mine) return null;
     const rank = 1 + ranked.filter((entry) => entry.points > mine.points).length;
@@ -868,7 +777,7 @@ export class ActivityStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Boards (/fg top, /fg me): per-person totals, ranks, top channels
+  // Boards (/fg me): per-person totals, summed across all their FG roles
   // ---------------------------------------------------------------------------
 
   /**
@@ -890,223 +799,6 @@ export class ActivityStore {
       vcSeconds += sum.vcSeconds;
     }
     return { messages, vcSeconds };
-  }
-
-  /**
-   * One user's per-day totals over `dates` (same order, oldest
-   * first), summed across all their FG roles — the sparkline series
-   * for /fg me.
-   */
-  getUserDailySeries(
-    guildId: string,
-    userId: string,
-    dates: string[],
-  ): Array<{ messages: number; vcSeconds: number }> {
-    return dates.map((date) => {
-      let messages = 0;
-      let vcSeconds = 0;
-      const byRole = this.data.guilds[guildId]?.days ?? {};
-      for (const byUser of Object.values(byRole)) {
-        const day = byUser[userId]?.[date];
-        if (!day) continue;
-        messages += day.messages;
-        vcSeconds += day.vcSeconds;
-      }
-      return { messages, vcSeconds };
-    });
-  }
-
-  /** Merge one user's (or one role's) day buckets into a channel map. */
-  private sumChannelMap(
-    days: Record<string, DayActivity> | undefined,
-    dates: string[] | null,
-  ): Record<string, ChannelActivity> {
-    const out: Record<string, ChannelActivity> = {};
-    if (!days) return out;
-    const wanted = dates === null ? null : new Set(dates);
-    for (const [date, activity] of Object.entries(days)) {
-      if (wanted && !wanted.has(date)) continue;
-      for (const [channelId, entry] of Object.entries(activity.channels ?? {})) {
-        const total = (out[channelId] ??= { messages: 0, vcSeconds: 0 });
-        total.messages += entry.messages;
-        total.vcSeconds += entry.vcSeconds;
-      }
-    }
-    return out;
-  }
-
-  /** Pick the top entry of a channel map by one stat (ties: lowest channel id). */
-  private topChannelEntry(
-    map: Record<string, ChannelActivity>,
-    stat: "messages" | "vcSeconds",
-  ): { channelId: string; messages: number; vcSeconds: number } | null {
-    let best: { channelId: string; messages: number; vcSeconds: number } | null = null;
-    for (const [channelId, entry] of Object.entries(map)) {
-      if (entry[stat] <= 0) continue;
-      if (
-        !best ||
-        entry[stat] > best[stat] ||
-        (entry[stat] === best[stat] && channelId < best.channelId)
-      ) {
-        best = { channelId, messages: entry.messages, vcSeconds: entry.vcSeconds };
-      }
-    }
-    return best;
-  }
-
-  /**
-   * One user's top channels over the given dates, summed across all
-   * their FG roles: the text channel with the most messages, and the
-   * voice channel with the most VC time. Null when the user has no
-   * activity of that kind in the window.
-   */
-  getUserTopChannels(
-    guildId: string,
-    userId: string,
-    dates: string[],
-  ): {
-    text: { channelId: string; messages: number; vcSeconds: number } | null;
-    voice: { channelId: string; messages: number; vcSeconds: number } | null;
-  } {
-    const merged: Record<string, ChannelActivity> = {};
-    const byRole = this.data.guilds[guildId]?.days ?? {};
-    for (const byUser of Object.values(byRole)) {
-      for (const [channelId, entry] of Object.entries(
-        this.sumChannelMap(byUser[userId], dates),
-      )) {
-        const total = (merged[channelId] ??= { messages: 0, vcSeconds: 0 });
-        total.messages += entry.messages;
-        total.vcSeconds += entry.vcSeconds;
-      }
-    }
-    return {
-      text: this.topChannelEntry(merged, "messages"),
-      voice: this.topChannelEntry(merged, "vcSeconds"),
-    };
-  }
-
-  /**
-   * Server-wide top channels over the given dates, across all
-   * tracked users and all FG roles: top text channels by messages
-   * and top voice channels by VC time. Ties break on the lowest
-   * channel id (deterministic). Channels with zero of the ranked
-   * stat never appear.
-   */
-  getTopChannels(
-    guildId: string,
-    dates: string[],
-    limit: number,
-  ): {
-    text: Array<{ channelId: string; messages: number; vcSeconds: number }>;
-    voice: Array<{ channelId: string; messages: number; vcSeconds: number }>;
-  } {
-    const merged: Record<string, ChannelActivity> = {};
-    const byRole = this.data.guilds[guildId]?.days ?? {};
-    for (const byUser of Object.values(byRole)) {
-      for (const days of Object.values(byUser)) {
-        for (const [channelId, entry] of Object.entries(
-          this.sumChannelMap(days, dates),
-        )) {
-          const total = (merged[channelId] ??= { messages: 0, vcSeconds: 0 });
-          total.messages += entry.messages;
-          total.vcSeconds += entry.vcSeconds;
-        }
-      }
-    }
-    const sortBy = (stat: "messages" | "vcSeconds") =>
-      Object.entries(merged)
-        .filter(([, entry]) => entry[stat] > 0)
-        .map(([channelId, entry]) => ({
-          channelId,
-          messages: entry.messages,
-          vcSeconds: entry.vcSeconds,
-        }))
-        .sort(
-          (a, b) => b[stat] - a[stat] || (a.channelId < b.channelId ? -1 : 1),
-        )
-        .slice(0, limit);
-    return { text: sortBy("messages"), voice: sortBy("vcSeconds") };
-  }
-
-  /**
-   * Top crews by one stat over the given dates — the /fg top
-   * overview lists. "messages" ranks by 14d messages (ties: more VC
-   * time, then role id); "vcSeconds" ranks by 14d voice time (ties:
-   * more messages, then role id). Crews with zero of the ranked stat
-   * never appear.
-   */
-  getTopCrewsByStat(
-    guildId: string,
-    roleIds: string[],
-    limit: number,
-    dates: string[],
-    stat: "messages" | "vcSeconds",
-  ): CrewTotals[] {
-    const totals: CrewTotals[] = [];
-    for (const roleId of roleIds) {
-      const byUser = this.data.guilds[guildId]?.days[roleId] ?? {};
-      let messages = 0;
-      let vcSeconds = 0;
-      for (const days of Object.values(byUser)) {
-        const sum = this.sumDays(days, dates);
-        messages += sum.messages;
-        vcSeconds += sum.vcSeconds;
-      }
-      const points = pointsFor(messages, vcSeconds);
-      if (stat === "messages" ? messages <= 0 : vcSeconds <= 0) continue;
-      totals.push({ roleId, messages, vcSeconds, points });
-    }
-    totals.sort((a, b) =>
-      stat === "messages"
-        ? b.messages - a.messages ||
-          b.vcSeconds - a.vcSeconds ||
-          a.roleId.localeCompare(b.roleId)
-        : b.vcSeconds - a.vcSeconds ||
-          b.messages - a.messages ||
-          a.roleId.localeCompare(b.roleId),
-    );
-    return totals.slice(0, limit);
-  }
-
-  /**
-   * One user's server rank by 14d messages and by 14d voice, among
-   * all tracked FG holders — Statbot's Server Ranks. Competition
-   * ranking, same as the crew rank: equal scores share a rank (1 +
-   * the count of users strictly ahead). Each pool only counts users
-   * with activity of that kind in the window: a voice-only user is
-   * ranked for voice but not for messages, and a user with no
-   * activity at all gets null for both.
-   */
-  getServerRanks(
-    guildId: string,
-    userId: string,
-    dates: string[],
-  ): {
-    message: { rank: number; of: number } | null;
-    voice: { rank: number; of: number } | null;
-  } {
-    const totals = new Map<string, { messages: number; vcSeconds: number }>();
-    const byRole = this.data.guilds[guildId]?.days ?? {};
-    for (const byUser of Object.values(byRole)) {
-      for (const [id, days] of Object.entries(byUser)) {
-        const sum = this.sumDays(days, dates);
-        const entry = totals.get(id) ?? { messages: 0, vcSeconds: 0 };
-        entry.messages += sum.messages;
-        entry.vcSeconds += sum.vcSeconds;
-        totals.set(id, entry);
-      }
-    }
-    const rankBy = (
-      stat: "messages" | "vcSeconds",
-    ): { rank: number; of: number } | null => {
-      const mine = totals.get(userId);
-      if (!mine || mine[stat] <= 0) return null;
-      const pool = [...totals.values()].filter((entry) => entry[stat] > 0);
-      const rank =
-        1 + pool.filter((entry) => entry[stat] > mine[stat]).length;
-      return { rank, of: pool.length };
-    };
-    return { message: rankBy("messages"), voice: rankBy("vcSeconds") };
   }
 
   /** Queue a save ~1s out, coalescing bursts (chatty servers). */

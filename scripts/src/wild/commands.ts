@@ -90,41 +90,15 @@ export const blacklistCommand = new SlashCommandBuilder()
     command.setName("list").setDescription("List all blacklist entries"),
   );
 
-const ADMIN_PERMISSION = PermissionFlagsBits.ManageGuild;
-
-function hasManageServer(interaction: ChatInputCommandInteraction): boolean {
-  // Discord sends the member's *effective* permissions in the slash
-  // interaction payload, and ADMINISTRATOR expands to ALL permissions
-  // there — so `has(ManageGuild, false)` is TRUE for any Administrator
-  // on the slash path, even though checkAdmin=false. (The checkAdmin
-  // defence only works against GuildMember.permissions, which holds
-  // literal role bits — the payload does not.) A raw Administrator
-  // must never pass through the Manage Server bit, so exclude them
-  // explicitly. The same conjunction works on the prefix path, where
-  // the fake interaction carries the member's literal role bits
-  // (Administrator is just the 0x8 bit there, so ManageGuild is false
-  // already). Literal Manage Server without Administrator is still a
-  // staff signal.
-  try {
-    const permissions = interaction.memberPermissions;
-    if (!permissions) return false;
-    return Boolean(
-      permissions.has(ADMIN_PERMISSION, false) &&
-        !permissions.has(PermissionFlagsBits.Administrator, false),
-    );
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Gate for the guard commands (/protect, /whitelist, /status, /setup,
- * /blacklist add/remove): the server owner, a holder of one of the six
- * staff admin roles, a whitelisted member, or a member with literal
- * Manage Server. The Discord Administrator permission alone grants
- * nothing (see hasManageServer). Fetch the member fresh: a cached
- * member could still show a staff admin role or whitelisted role that
- * was already removed.
+ * /blacklist add/remove): the server owner, a holder of the staff
+ * admin role, or a whitelisted member. A member with the literal
+ * Manage Server Discord permission grants nothing on its own — the
+ * bot ignores them exactly like any other non-whitelisted person.
+ * The Discord Administrator permission alone grants nothing either.
+ * Fetch the member fresh: a cached member could still show a staff
+ * admin role or whitelisted role that was already removed.
  *
  * An authorisation failure is SILENTLY IGNORED — no reply at all, not
  * even an ephemeral error (see ignoreUnauthorized). The gate is still
@@ -138,7 +112,6 @@ async function requireGuardAccess(
   const member = await fetchMemberFresh(guild, interaction.user.id);
   if (member && isBotAdmin(member, guild.ownerId)) return true;
   if (member && isWhitelisted(member, settings)) return true;
-  if (hasManageServer(interaction)) return true;
   await ignoreUnauthorized(interaction);
   return false;
 }
@@ -472,15 +445,15 @@ async function handleBlacklistList(
 ): Promise<void> {
   const guild = interaction.guild!;
   const settings = store.get(guild.id);
-  // Manage Server or whitelisted (the server owner and staff admin
-  // roles bypass too). Fresh fetch: a cached member could still show an
+  // Whitelisted (the server owner and staff admin roles bypass
+  // too). A member with literal Manage Server grants nothing on
+  // their own. Fresh fetch: a cached member could still show an
   // admin role or whitelisted role that was already removed. An
   // authorisation failure is silently ignored — no reply at all, not
   // even an ephemeral error (see ignoreUnauthorized).
   const member = await fetchMemberFresh(guild, interaction.user.id);
   if (
     !isBotAdmin(member, guild.ownerId) &&
-    !hasManageServer(interaction) &&
     !(member && isWhitelisted(member, settings))
   ) {
     await ignoreUnauthorized(interaction);
@@ -787,11 +760,11 @@ export async function handleGuardCommand(
   }
 
   // Every guard command requires guard access (owner, staff admin
-  // role, whitelisted, or literal Manage Server — see
-  // requireGuardAccess), except /blacklist list, which Manage Server
-  // members or whitelisted members can use (the list handler itself
-  // enforces that — the owner and staff admin roles bypass too).
-  // An authorisation failure is silently ignored, never an error.
+  // role, or whitelisted — see requireGuardAccess), except
+  // /blacklist list, which whitelisted members can use (the list
+  // handler itself enforces that — the owner and staff admin roles
+  // bypass too). An authorisation failure is silently ignored,
+  // never an error.
   const isBlacklistList =
     interaction.commandName === "blacklist" &&
     interaction.options.getSubcommand() === "list";

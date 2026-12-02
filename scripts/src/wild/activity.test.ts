@@ -9,18 +9,11 @@ import {
   ActivityStore,
   ActivityTracker,
   datesForTimeframe,
-  formatCount,
   formatCountCommas,
-  formatHours,
   formatHoursCompact,
-  formatHoursOneDecimal,
   formatMessageCount,
-  formatStatbotDate,
-  formatVcDuration,
   pointsFor,
   rangeDates,
-  sparkline,
-  timeframeResetMs,
   utcDateString,
 } from "./activity.js";
 
@@ -286,31 +279,6 @@ test("pointsFor: 1 message = 1 pt, 1 VC minute = 2 pts, whole minutes only", () 
   assert.equal(pointsFor(3, 0), 3);
 });
 
-test("formatVcDuration renders minutes and hours", () => {
-  assert.equal(formatVcDuration(0), "0 min");
-  assert.equal(formatVcDuration(45 * 60), "45 min");
-  assert.equal(formatVcDuration(60 * 60), "1h");
-  assert.equal(formatVcDuration(130 * 60), "2h 10m");
-});
-
-test("formatCount is plain below 1000 and Statbot-style k above", () => {
-  assert.equal(formatCount(0), "0");
-  assert.equal(formatCount(409), "409");
-  assert.equal(formatCount(999), "999");
-  assert.equal(formatCount(1000), "1k");
-  assert.equal(formatCount(1500), "1.5k");
-  assert.equal(formatCount(1510), "1.51k");
-  assert.equal(formatCount(3340), "3.34k");
-  assert.equal(formatCount(1_500_000), "1.5M");
-});
-
-test("formatHours is always two decimals", () => {
-  assert.equal(formatHours(0), "0.00 hours");
-  assert.equal(formatHours(21_780), "6.05 hours");
-  assert.equal(formatHours(44_100), "12.25 hours");
-  assert.equal(formatHours(60_732), "16.87 hours");
-});
-
 test("formatHoursCompact is minimalist: at most 1 decimal, '.0' trimmed, 'h' unit", () => {
   assert.equal(formatHoursCompact(0), "0h");
   assert.equal(formatHoursCompact(120), "0h");
@@ -331,21 +299,6 @@ test("formatMessageCount uses commas and correct singular/plural", () => {
   assert.equal(formatMessageCount(1510), "1,510 messages");
 });
 
-test("formatStatbotDate is UTC and reads like Statbot", () => {
-  assert.equal(formatStatbotDate(new Date(Date.UTC(2020, 9, 7))), "October 7, 2020");
-  assert.equal(formatStatbotDate(new Date(Date.UTC(2026, 10, 19))), "November 19, 2026");
-  assert.equal(formatStatbotDate(new Date(Date.UTC(2026, 0, 1))), "January 1, 2026");
-});
-
-test("sparkline scales to the max and is flat on all-zero data", () => {
-  assert.equal(sparkline([]), "");
-  assert.equal(sparkline([0, 0, 0]), "▁▁▁");
-  assert.equal(sparkline([0, 5, 10]), "▁▅█");
-  assert.equal(sparkline([10, 10, 10]), "███");
-  // 14 days, oldest left: only the newest day has activity.
-  assert.equal(sparkline([...Array(13).fill(0), 4]), "▁▁▁▁▁▁▁▁▁▁▁▁▁█");
-});
-
 test("rangeDates covers today plus the previous days", () => {
   assert.deepEqual(rangeDates(T0, 1), [utcDateString(T0)]);
   assert.deepEqual(rangeDates(T0, 3), [
@@ -355,18 +308,12 @@ test("rangeDates covers today plus the previous days", () => {
   ]);
 });
 
-test("Bleed formatters: commas for counts, one decimal for voice hours", () => {
+test("Bleed formatters: commas for counts", () => {
   assert.equal(formatCountCommas(0), "0");
   assert.equal(formatCountCommas(999), "999");
   assert.equal(formatCountCommas(1000), "1,000");
   assert.equal(formatCountCommas(1510), "1,510");
   assert.equal(formatCountCommas(1_500_000), "1,500,000");
-  assert.equal(formatHoursOneDecimal(0), "0.0");
-  assert.equal(formatHoursOneDecimal(60), "0.0");
-  assert.equal(formatHoursOneDecimal(1800), "0.5");
-  assert.equal(formatHoursOneDecimal(3600), "1.0");
-  assert.equal(formatHoursOneDecimal(5400), "1.5");
-  assert.equal(formatHoursOneDecimal(45_000), "12.5");
 });
 
 test("datesForTimeframe: daily is today, weekly is Monday to today, monthly is the 1st to today", () => {
@@ -431,22 +378,6 @@ test("datesForTimeframe: daily is today, weekly is Monday to today, monthly is t
     "2026-11-29",
     "2026-11-30",
   ]);
-});
-
-test("timeframeResetMs: next UTC midnight, next Monday, 1st of next month", () => {
-  // T0 is Tuesday 2026-12-01 noon UTC.
-  assert.equal(timeframeResetMs(T0, "daily"), Date.UTC(2026, 11, 2));
-  assert.equal(timeframeResetMs(T0, "weekly"), Date.UTC(2026, 11, 7));
-  assert.equal(timeframeResetMs(T0, "monthly"), Date.UTC(2027, 0, 1));
-  // Sunday 2026-12-06: the weekly reset is still the next Monday.
-  const sunday = Date.UTC(2026, 11, 6, 15, 0, 0);
-  assert.equal(timeframeResetMs(sunday, "weekly"), Date.UTC(2026, 11, 7));
-  assert.equal(timeframeResetMs(sunday, "monthly"), Date.UTC(2027, 0, 1));
-  // Monday 2026-11-30: the weekly reset is 7 days out, the monthly
-  // reset is the next day (Dec 1).
-  const monday = Date.UTC(2026, 10, 30, 9, 0, 0);
-  assert.equal(timeframeResetMs(monday, "weekly"), Date.UTC(2026, 11, 7));
-  assert.equal(timeframeResetMs(monday, "monthly"), Date.UTC(2026, 11, 1));
 });
 
 // ---------------------------------------------------------------------------
@@ -624,47 +555,109 @@ test("getCrewRank shares ranks on ties and is null with no activity", () => {
   assert.equal(store.getCrewRank(GUILD_ID, FG_ROLE_ID, "555555555555555552"), null);
 });
 
+test("getCrewRank is scoped to the window: old activity does not count", () => {
+  const store = new ActivityStore(null);
+  const seed = (userId: string, messages: number, when: number) => {
+    for (let i = 0; i < messages; i++) {
+      store.recordMessage(GUILD_ID, FG_ROLE_ID, userId, when, `wrank-${userId}-${when}-${i}`);
+    }
+  };
+  // MEMBER is active today; OTHER's 10 messages are 20 days old;
+  // a third member has 5 messages from 10 days ago.
+  seed(MEMBER_ID, 10, T0);
+  seed(OTHER_ID, 10, T0 - 20 * DAY_MS);
+  seed("555555555555555551", 5, T0 - 10 * DAY_MS);
+  // 1d and 7d: only MEMBER has activity in the window.
+  assert.deepEqual(
+    store.getCrewRank(GUILD_ID, FG_ROLE_ID, MEMBER_ID, rangeDates(T0, 1)),
+    { rank: 1, of: 1 },
+  );
+  assert.deepEqual(
+    store.getCrewRank(GUILD_ID, FG_ROLE_ID, MEMBER_ID, rangeDates(T0, 7)),
+    { rank: 1, of: 1 },
+  );
+  assert.equal(
+    store.getCrewRank(GUILD_ID, FG_ROLE_ID, OTHER_ID, rangeDates(T0, 1)),
+    null,
+  );
+  // 14d: MEMBER (10) leads, the third member (5) is second; OTHER's
+  // 20-day-old messages are outside the window.
+  assert.deepEqual(
+    store.getCrewRank(GUILD_ID, FG_ROLE_ID, MEMBER_ID, rangeDates(T0, 14)),
+    { rank: 1, of: 2 },
+  );
+  assert.deepEqual(
+    store.getCrewRank(GUILD_ID, FG_ROLE_ID, "555555555555555551", rangeDates(T0, 14)),
+    { rank: 2, of: 2 },
+  );
+  assert.equal(
+    store.getCrewRank(GUILD_ID, FG_ROLE_ID, OTHER_ID, rangeDates(T0, 14)),
+    null,
+  );
+  // No dates = all time, as before: MEMBER and OTHER tie at 10.
+  assert.deepEqual(store.getCrewRank(GUILD_ID, FG_ROLE_ID, MEMBER_ID), {
+    rank: 1,
+    of: 3,
+  });
+  assert.deepEqual(store.getCrewRank(GUILD_ID, FG_ROLE_ID, OTHER_ID), {
+    rank: 1,
+    of: 3,
+  });
+});
+
+test("getCrewRank in a window shares ties and counts voice minutes", () => {
+  const store = new ActivityStore(null);
+  store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "wvc-a");
+  store.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, T0, "wvc-b");
+  // OTHER also banked one VC minute 10 days ago: 2 points, so on
+  // the 14d window OTHER leads MEMBER 3–1; on the 1d window they tie.
+  store.creditVc(GUILD_ID, FG_ROLE_ID, OTHER_ID, T0 - 10 * DAY_MS, T0 - 10 * DAY_MS + 60_000);
+  assert.deepEqual(
+    store.getCrewRank(GUILD_ID, FG_ROLE_ID, MEMBER_ID, rangeDates(T0, 1)),
+    { rank: 1, of: 2 },
+  );
+  assert.deepEqual(
+    store.getCrewRank(GUILD_ID, FG_ROLE_ID, OTHER_ID, rangeDates(T0, 1)),
+    { rank: 1, of: 2 },
+  );
+  assert.deepEqual(
+    store.getCrewRank(GUILD_ID, FG_ROLE_ID, OTHER_ID, rangeDates(T0, 14)),
+    { rank: 1, of: 2 },
+  );
+  assert.deepEqual(
+    store.getCrewRank(GUILD_ID, FG_ROLE_ID, MEMBER_ID, rangeDates(T0, 14)),
+    { rank: 2, of: 2 },
+  );
+});
+
 // ---------------------------------------------------------------------------
-// Store: per-channel buckets and the board methods
+// Store: per-channel buckets and old-file loading
 // ---------------------------------------------------------------------------
 
 const TEXT_CHANNEL_ID = "121212121212121212";
 const TEXT_CHANNEL_2_ID = "131313131313131313";
 
-test("recordMessage credits the per-channel map; a message with no channel still counts", () => {
+test("recordMessage counts messages; a message with no channel still counts", () => {
   const store = new ActivityStore(null);
   store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "ch-1", TEXT_CHANNEL_ID);
   store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "ch-2", TEXT_CHANNEL_ID);
   store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "ch-3", TEXT_CHANNEL_2_ID);
   store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "ch-4");
   assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 4);
-  assert.deepEqual(
-    store.getUserTopChannels(GUILD_ID, MEMBER_ID, rangeDates(T0, 1)),
-    {
-      text: { channelId: TEXT_CHANNEL_ID, messages: 2, vcSeconds: 0 },
-      voice: null,
-    },
-  );
 });
 
-test("creditVc credits the per-channel map and splits across midnight per channel", () => {
+test("creditVc splits across midnight per day", () => {
   const store = new ActivityStore(null);
   const start = Date.UTC(2026, 11, 1, 23, 59, 0);
   const end = Date.UTC(2026, 11, 2, 0, 1, 0);
   store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, start, end, VC_CHANNEL_ID);
   assert.deepEqual(
-    store.getUserTopChannels(GUILD_ID, MEMBER_ID, ["2026-12-01"]),
-    {
-      text: null,
-      voice: { channelId: VC_CHANNEL_ID, messages: 0, vcSeconds: 60 },
-    },
+    store.getUserRangeStats(GUILD_ID, FG_ROLE_ID, MEMBER_ID, ["2026-12-01"]),
+    { messages: 0, vcSeconds: 60 },
   );
   assert.deepEqual(
-    store.getUserTopChannels(GUILD_ID, MEMBER_ID, ["2026-12-02"]),
-    {
-      text: null,
-      voice: { channelId: VC_CHANNEL_ID, messages: 0, vcSeconds: 60 },
-    },
+    store.getUserRangeStats(GUILD_ID, FG_ROLE_ID, MEMBER_ID, ["2026-12-02"]),
+    { messages: 0, vcSeconds: 60 },
   );
 });
 
@@ -695,128 +688,6 @@ test("an activity file written before the channel map existed loads fine", async
   await store.load();
   assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 3);
   assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 120);
-  // No channel map: top channels are empty, not an error.
-  assert.deepEqual(store.getUserTopChannels(GUILD_ID, MEMBER_ID, ["2026-12-01"]), {
-    text: null,
-    voice: null,
-  });
-});
-
-test("getUserTopChannels sums across roles and picks the top text and voice channels", () => {
-  const store = new ActivityStore(null);
-  for (let i = 0; i < 5; i++) {
-    store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, `tc-a-${i}`, TEXT_CHANNEL_ID);
-  }
-  for (let i = 0; i < 3; i++) {
-    store.recordMessage(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID, T0, `tc-b-${i}`, TEXT_CHANNEL_ID);
-  }
-  for (let i = 0; i < 2; i++) {
-    store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, `tc-c-${i}`, TEXT_CHANNEL_2_ID);
-  }
-  store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, T0 + 120_000, VC_CHANNEL_ID);
-  store.creditVc(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID, T0, T0 + 60_000, VC_CHANNEL_2_ID);
-  // Text: 8 messages in the first channel (5 + 3 across two roles).
-  // Voice: 120s in the first VC, 60s in the second.
-  assert.deepEqual(
-    store.getUserTopChannels(GUILD_ID, MEMBER_ID, rangeDates(T0, 1)),
-    {
-      text: { channelId: TEXT_CHANNEL_ID, messages: 8, vcSeconds: 0 },
-      voice: { channelId: VC_CHANNEL_ID, messages: 0, vcSeconds: 120 },
-    },
-  );
-});
-
-test("getTopChannels ranks the server-wide top channels by messages and voice", () => {
-  const store = new ActivityStore(null);
-  for (let i = 0; i < 4; i++) {
-    store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, `st-a-${i}`, TEXT_CHANNEL_ID);
-  }
-  for (let i = 0; i < 2; i++) {
-    store.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, T0, `st-b-${i}`, TEXT_CHANNEL_2_ID);
-  }
-  store.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, T0, "st-c", TEXT_CHANNEL_ID);
-  store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, T0 + 300_000, VC_CHANNEL_2_ID);
-  store.creditVc(GUILD_ID, FG_ROLE_ID, OTHER_ID, T0, T0 + 60_000, VC_CHANNEL_ID);
-  const top = store.getTopChannels(GUILD_ID, rangeDates(T0, 1), 3);
-  assert.deepEqual(top.text, [
-    { channelId: TEXT_CHANNEL_ID, messages: 5, vcSeconds: 0 },
-    { channelId: TEXT_CHANNEL_2_ID, messages: 2, vcSeconds: 0 },
-  ]);
-  assert.deepEqual(top.voice, [
-    { channelId: VC_CHANNEL_2_ID, messages: 0, vcSeconds: 300 },
-    { channelId: VC_CHANNEL_ID, messages: 0, vcSeconds: 60 },
-  ]);
-});
-
-test("getServerRanks shares ranks on ties and keeps voice-only users out of the message pool", () => {
-  const store = new ActivityStore(null);
-  const thirdId = "555555555555555551";
-  for (let i = 0; i < 10; i++) {
-    store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, `sr-a-${i}`);
-    store.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, T0, `sr-b-${i}`);
-  }
-  for (let i = 0; i < 5; i++) {
-    store.recordMessage(GUILD_ID, FG_ROLE_ID, thirdId, T0, `sr-c-${i}`);
-  }
-  store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, T0 + 3_600_000);
-  store.creditVc(GUILD_ID, FG_ROLE_ID, thirdId, T0, T0 + 1_800_000);
-  // Messages: MEMBER and OTHER tie at 10 (rank 1 of 3), third is 3rd.
-  // Voice: MEMBER 1st of 2, third 2nd; OTHER has no voice time at all.
-  assert.deepEqual(store.getServerRanks(GUILD_ID, MEMBER_ID, rangeDates(T0, 14)), {
-    message: { rank: 1, of: 3 },
-    voice: { rank: 1, of: 2 },
-  });
-  assert.deepEqual(store.getServerRanks(GUILD_ID, OTHER_ID, rangeDates(T0, 14)), {
-    message: { rank: 1, of: 3 },
-    voice: null,
-  });
-  assert.deepEqual(store.getServerRanks(GUILD_ID, thirdId, rangeDates(T0, 14)), {
-    message: { rank: 3, of: 3 },
-    voice: { rank: 2, of: 2 },
-  });
-  assert.deepEqual(
-    store.getServerRanks(GUILD_ID, "555555555555555552", rangeDates(T0, 14)),
-    { message: null, voice: null },
-  );
-});
-
-test("getTopCrewsByStat ranks by messages or voice, not by points", () => {
-  const store = new ActivityStore(null);
-  for (let i = 0; i < 5; i++) {
-    store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, `cs-a-${i}`);
-  }
-  store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, T0 + 600_000);
-  for (let i = 0; i < 20; i++) {
-    store.recordMessage(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID, T0, `cs-b-${i}`);
-  }
-  // By points role A wins (5 + 20 = 25 vs 20); by messages role B
-  // wins (20 vs 5); by voice only role A appears at all.
-  assert.deepEqual(
-    store
-      .getTopCrewsByStat(GUILD_ID, [FG_ROLE_ID, FG_ROLE_2_ID], 3, rangeDates(T0, 14), "messages")
-      .map((entry) => entry.roleId),
-    [FG_ROLE_2_ID, FG_ROLE_ID],
-  );
-  assert.deepEqual(
-    store
-      .getTopCrewsByStat(GUILD_ID, [FG_ROLE_ID, FG_ROLE_2_ID], 3, rangeDates(T0, 14), "vcSeconds")
-      .map((entry) => entry.roleId),
-    [FG_ROLE_ID],
-  );
-});
-
-test("getUserDailySeries returns per-day totals oldest first", () => {
-  const store = new ActivityStore(null);
-  store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0 - 13 * DAY_MS, "ds-13");
-  store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0 - 13 * DAY_MS, "ds-13b");
-  store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0 - 6 * DAY_MS, T0 - 6 * DAY_MS + 90_000);
-  store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "ds-0");
-  const series = store.getUserDailySeries(GUILD_ID, MEMBER_ID, rangeDates(T0, 14));
-  assert.equal(series.length, 14);
-  assert.deepEqual(series[0], { messages: 2, vcSeconds: 0 });
-  assert.deepEqual(series[7], { messages: 0, vcSeconds: 90 });
-  assert.deepEqual(series[13], { messages: 1, vcSeconds: 0 });
-  assert.deepEqual(series[1], { messages: 0, vcSeconds: 0 });
 });
 
 // ---------------------------------------------------------------------------
@@ -1095,7 +966,7 @@ test("tracker moves a session between channels without double-counting", async (
   assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 180);
 });
 
-test("tracker credits a message to its channel", async () => {
+test("tracker counts messages sent in different channels", async () => {
   const store = new ActivityStore(null);
   const settings = makeSettings();
   let nowMs = T0;
@@ -1116,13 +987,7 @@ test("tracker credits a message to its channel", async () => {
     ),
     true,
   );
-  assert.deepEqual(
-    store.getUserTopChannels(GUILD_ID, MEMBER_ID, rangeDates(T0, 1)),
-    {
-      text: { channelId: TEXT_CHANNEL_ID, messages: 1, vcSeconds: 0 },
-      voice: null,
-    },
-  );
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 2);
 });
 
 test("tracker credits each VC channel its own time on a move", async () => {
@@ -1144,24 +1009,10 @@ test("tracker credits each VC channel its own time on a move", async () => {
   nowMs += 60_000;
   const leave = setup.leave(MEMBER_ID);
   await tracker.handleVoiceState(leave.oldState, leave.newState, settingsStore);
-  // 120s in the first VC, 60s in the second — each channel keeps
-  // its own time, and the top channel is the first one.
-  assert.deepEqual(
-    store.getUserTopChannels(GUILD_ID, MEMBER_ID, rangeDates(T0, 1)),
-    {
-      text: null,
-      voice: { channelId: VC_CHANNEL_ID, messages: 0, vcSeconds: 120 },
-    },
-  );
-  // Server-wide both members sat the same time in each channel, so
-  // the server totals are exactly double the member's.
-  assert.deepEqual(
-    store.getTopChannels(GUILD_ID, rangeDates(T0, 1), 3).voice,
-    [
-      { channelId: VC_CHANNEL_ID, messages: 0, vcSeconds: 240 },
-      { channelId: VC_CHANNEL_2_ID, messages: 0, vcSeconds: 120 },
-    ],
-  );
+  // 120s in the first VC, 60s in the second — each counted once,
+  // and the other member sat the same time in each channel.
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 180);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, OTHER_ID).vcSeconds, 180);
 });
 
 // ---------------------------------------------------------------------------
@@ -1191,14 +1042,6 @@ test("heartbeat credits VC time incrementally while the session is still open", 
     );
   }
   assert.ok(store.getSession(GUILD_ID, MEMBER_ID));
-  // The channel map grows with the ticks too.
-  assert.deepEqual(
-    store.getUserTopChannels(GUILD_ID, MEMBER_ID, rangeDates(T0, 1)),
-    {
-      text: null,
-      voice: { channelId: VC_CHANNEL_ID, messages: 0, vcSeconds: 180 },
-    },
-  );
 });
 
 test("disconnect after tick-crediting adds only the remainder, never double-counts", async () => {

@@ -10,7 +10,7 @@ test("wildFieldEmbed: no color, no footer, no timestamp, one field per item", ()
   const embed = wildFieldEmbed(
     "Help - FG (1/2)",
     [
-      { name: "`/fg base @role`", value: "Set the FG base role\nWho: Manage Server" },
+      { name: "`/fg base @role`", value: "Set the FG base role\nWho: Server owner" },
       { name: "`/fg color <color> [second_color]`", value: "Recolor your FG role\nWho: FG owner" },
     ],
     "Personal FG roles.",

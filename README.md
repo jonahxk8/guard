@@ -53,11 +53,10 @@ The server owner and holders of the staff admin role can use the
 bot fully, exactly like each other. Who can use what: the guard
 commands (`/protect`, `/whitelist`, `/status`, `/setup`,
 `/blacklist add`, `/blacklist remove`, `/blacklist list`) need the
-server owner, a staff admin role, a whitelisted member, or literal
-Manage Server. `/fg base` and `/fg cleanup` need the server owner, a
-staff admin role, or literal Manage Server. `/fg list` needs the
-server owner, a staff admin role, a whitelisted member, or literal
-Manage Server. `/fg create` and `/fg add` need the server owner, a
+server owner, a staff admin role, or a whitelisted member.
+`/fg base` and `/fg cleanup` need the server owner or a staff admin
+role. `/fg list` needs the
+server owner, a staff admin role, or a whitelisted member. `/fg create` and `/fg add` need the server owner, a
 staff admin role, or a whitelisted member. `/fg color` needs an FG
 role of your own. `/fg rename`, `/fg icon`, `/fg remove`,
 `/fg share`, `/fg kick`, `/fg drop`, `/fg members`, and `/fg auth` work on your
@@ -124,7 +123,7 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
   creates the webhook itself, so it needs Manage Webhooks in the
   channel; without it, logs fall back to sending as the bot.
 - `/fg base @role` / `,fg base @role` — set the base role FG roles sit
-  under (owner, staff admin, or Manage Server).
+  under (owner or staff admin).
 - `/fg color <color> [second_color]` / `,fg color <color> [second_color]` —
   recolor your own FG role. One hex = solid, two = gradient, separated
   by a space or a comma. Colors are hex codes only: `#rrggbb`, `rrggbb`,
@@ -163,10 +162,9 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
   owner first, plain names, one per line (25 max with a "+N more"
   line). The role is worked out from you, like `/fg share`.
 - `/fg list` / `,fg list` — list all FG roles and their owners, one
-  line per role: the role itself, then the owner's name (owner, staff
-  admin, whitelisted, or Manage Server).
+  line per role: the role itself, then the owner's name (owner, staff admin, or whitelisted).
 - `/fg cleanup` / `,fg cleanup` — remove FG roles whose owners left
-  the server (owner, staff admin, or Manage Server).
+  the server (owner or staff admin).
 - `/fg share @member` / `,fg share @member` — offer an FG role to a
   member (see "Sharing FG roles" below). The role is picked for you:
   your own FG role first, otherwise the one FG role you can share.
@@ -203,7 +201,10 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
   Prev/Next buttons (caller-only, buttons disable after 5 minutes
   and leave the last page visible). Page 1 = last 1 day, page 2 =
   last 7 days, page 3 = last 14 days; each page shows only that
-  window: Messages, Voice Activity, and Rank in crew. The header stays Statbot-style: author = the
+  window's Messages and Voice Activity, plus Rank in crew
+  (all-time) — the rank covers all recorded activity and never
+  resets, so it reads the same on all three pages, and a member
+  with no activity at all shows "Not ranked yet". The header stays Statbot-style: author = the
   member's server display name, title = their credited FG role,
   thumbnail = their avatar; the footer labels the page ("1d — Page
   1/3", and so on). Numbers are minimalist: messages
@@ -221,24 +222,21 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
   role, and the old role's points stay with the old role — points
   never move.
 - `/fg vc setup [#category]` / `,fg vc setup [#category]` — enable
-  weekly FG voice channels (owner, staff admin, or Manage Server).
+  weekly FG voice channels (owner or staff admin).
   See "FG voice channels" below.
 - `/fg vc rotate` / `,fg vc rotate` — run the FG voice channel
-  rotation now (owner, staff admin, or Manage Server).
+  rotation now (owner or staff admin).
 - `/fg vc off` / `,fg vc off` — stop the weekly FG voice channel
-  rotation. Existing voice channels are left in place (owner, staff
-  admin, or Manage Server).
-- `/fg board setup [#channel] [timeframe]` / `,fg board setup [#channel] [timeframe]` — post the FG leaderboard as one public message in a channel (or this channel), weekly by default, and refresh it every 30 seconds (owner, staff admin, or Manage Server). An optional timeframe switches the window — daily, weekly, or monthly; re-running setup with no timeframe keeps the stored one. Re-running setup in another channel moves the board. See "FG leaderboards" below.
-- `/fg board off` / `,fg board off` — stop auto-updating the posted leaderboard. The posted message is left in place (owner, staff admin, or Manage Server).
-- `/fg board emotes` — set custom rank emotes for the leaderboard, via a pop-up form: one emoji per line, 1st to 10th place, blank line = the default badge for that rank. An empty form resets the board to the defaults. A custom emoji must come from a server Wild is in, otherwise it renders as broken text. Slash only — `,fg board emotes` just tells you to use the slash command, because a prefix message cannot open a pop-up form (owner, staff admin, or Manage Server).
+  rotation. Existing voice channels are left in place (owner or staff admin).
+- `/fg board setup [#channel] [timeframe]` / `,fg board setup [#channel] [timeframe]` — post the FG leaderboard as one public message in a channel (or this channel), weekly by default, and refresh it every 30 seconds (owner or staff admin). An optional timeframe switches the window — daily, weekly, or monthly; re-running setup with no timeframe keeps the stored one. Re-running setup in another channel moves the board. See "FG leaderboards" below.
+- `/fg board off` / `,fg board off` — stop auto-updating the posted leaderboard. The posted message is left in place (owner or staff admin).
+- `/fg board emotes` — set custom rank emotes for the leaderboard, via a pop-up form: one emoji per line, 1st to 10th place, blank line = the default badge for that rank. An empty form resets the board to the defaults. A custom emoji must come from a server Wild is in, otherwise it renders as broken text. Slash only — `,fg board emotes` just tells you to use the slash command, because a prefix message cannot open a pop-up form (owner or staff admin).
 - `/blacklist add @user @role` / `,blacklist add @user @role` —
-  blacklist a member from a protected role (owner, staff admin,
-  whitelisted, or Manage Server).
+  blacklist a member from a protected role (owner, staff admin, or whitelisted).
 - `/blacklist remove @user @role` / `,blacklist remove @user @role` —
-  unblacklist them (owner, staff admin, whitelisted, or Manage Server).
+  unblacklist them (owner, staff admin, or whitelisted).
 - `/blacklist list` / `,blacklist list` — list the blacklist, 10 users
-  per page with Prev/Next buttons (owner, staff admin, whitelisted, or
-  Manage Server).
+  per page with Prev/Next buttons (owner, staff admin, or whitelisted).
 - `/help` / `,help` — show all commands, grouped by category.
   `/help fg` (or `,help fg`) shows one category; `/help fg create`
   shows just that command. A bare `,fg` or `,blacklist` just points at

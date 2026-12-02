@@ -16,6 +16,7 @@ import {
 } from "./commands.js";
 
 const GUILD_ID = "111111111111111111";
+const OWNER_ID = "999999999999999999";
 const ROLE_ID = "333333333333333333";
 const USER_ID = "222222222222222222";
 const CHANNEL_ID = "444444444444444444";
@@ -87,6 +88,12 @@ function createInteraction(options: {
   botAboveRole?: boolean;
   isDangerousRole?: boolean;
   userId?: string;
+  /**
+   * The caller (defaults to userId, which defaults to the guild
+   * owner). Separate from userId because several tests target a
+   * different user than the one running the command.
+   */
+  callerId?: string;
   roleId?: string;
   channelId?: string;
   subcommand?: string;
@@ -141,7 +148,7 @@ function createInteraction(options: {
   const interaction = {
     commandName: options.commandName,
     guildId: GUILD_ID,
-    user: { id: options.userId ?? "999999999999999999", username: "Alex" },
+    user: { id: options.callerId ?? options.userId ?? "999999999999999999", username: "Alex" },
     guild: {
       id: GUILD_ID,
       ownerId: "999999999999999999",
@@ -287,6 +294,27 @@ test("/protect rejects an Administrator role", async () => {
   assert.match(replyTextOf(interaction.replies[0]), /Administrator/i);
 });
 
+test("/protect by a literal Manage Server holder is silently ignored", async () => {
+  // A member with literal Manage Server (and no Administrator) used
+  // to pass the guard gate; now they are ignored exactly like any
+  // other non-whitelisted person. The mock grants Manage Server by
+  // default (canManageServer is not set to false here).
+  const config = createStore();
+  const interaction = createInteraction({
+    commandName: "protect",
+    roleId: ROLE_ID,
+    userId: USER_ID,
+  });
+
+  await handleGuardCommand(interaction.interaction, config.store);
+
+  assert.equal(config.getSaveCount(), 0);
+  assert.deepEqual(config.getSettings().protectedRoleIds, []);
+  assert.deepEqual(interaction.replies, []);
+  assert.deepEqual(interaction.defers, [{ ephemeral: true }]);
+  assert.equal(interaction.deletes.length, 1);
+});
+
 test("/protect without Manage Server is silently ignored", async () => {
   // An authorisation failure sends NO reply at all — not even an
   // ephemeral error. Slash interactions are deferred ephemerally and
@@ -356,6 +384,7 @@ test("/whitelist toggles a user on and then off", async () => {
   const config = createStore();
   const add = createInteraction({
     commandName: "whitelist",
+    callerId: OWNER_ID,
     userId: USER_ID,
   });
 
@@ -368,6 +397,7 @@ test("/whitelist toggles a user on and then off", async () => {
 
   const remove = createInteraction({
     commandName: "whitelist",
+    callerId: OWNER_ID,
     userId: USER_ID,
   });
   await handleGuardCommand(remove.interaction, config.store);
@@ -576,6 +606,7 @@ test("/blacklist add requires the role to be protected first", async () => {
   const interaction = createInteraction({
     commandName: "blacklist",
     subcommand: "add",
+    callerId: OWNER_ID,
     userId: USER_ID,
     roleId: ROLE_ID,
   });
@@ -606,6 +637,7 @@ test("/blacklist add works for an FG role without /protect", async () => {
   const interaction = createInteraction({
     commandName: "blacklist",
     subcommand: "add",
+    callerId: OWNER_ID,
     userId: USER_ID,
     roleId: ROLE_ID,
   });
@@ -622,6 +654,7 @@ test("/blacklist add, duplicate add, remove, and list round-trip", async () => {
   const add = createInteraction({
     commandName: "blacklist",
     subcommand: "add",
+    callerId: OWNER_ID,
     userId: USER_ID,
     roleId: ROLE_ID,
   });
@@ -633,6 +666,7 @@ test("/blacklist add, duplicate add, remove, and list round-trip", async () => {
   const duplicate = createInteraction({
     commandName: "blacklist",
     subcommand: "add",
+    callerId: OWNER_ID,
     userId: USER_ID,
     roleId: ROLE_ID,
   });
@@ -659,6 +693,7 @@ test("/blacklist add, duplicate add, remove, and list round-trip", async () => {
   const remove = createInteraction({
     commandName: "blacklist",
     subcommand: "remove",
+    callerId: OWNER_ID,
     userId: USER_ID,
     roleId: ROLE_ID,
   });
@@ -670,6 +705,7 @@ test("/blacklist add, duplicate add, remove, and list round-trip", async () => {
   const removeAgain = createInteraction({
     commandName: "blacklist",
     subcommand: "remove",
+    callerId: OWNER_ID,
     userId: USER_ID,
     roleId: ROLE_ID,
   });
@@ -701,6 +737,24 @@ test("/blacklist list works for a whitelisted member without Manage Server", asy
   assert.equal(embed?.fields?.length, 1);
   assert.equal(embed?.fields?.[0].name, "1. Alex");
   assert.equal(embed?.fields?.[0].value, "Blacklisted from Pic");
+});
+
+test("/blacklist list by a literal Manage Server holder is silently ignored", async () => {
+  // Same gate as /protect: a member with literal Manage Server (and
+  // no Administrator) used to see the list; now they are ignored.
+  // The mock grants Manage Server by default here.
+  const config = createStore();
+  const interaction = createInteraction({
+    commandName: "blacklist",
+    subcommand: "list",
+    userId: USER_ID,
+  });
+
+  await handleGuardCommand(interaction.interaction, config.store);
+
+  assert.deepEqual(interaction.replies, []);
+  assert.deepEqual(interaction.defers, [{ ephemeral: true }]);
+  assert.equal(interaction.deletes.length, 1);
 });
 
 test("/blacklist list by a non-whitelisted member without Manage Server is silently ignored", async () => {
@@ -758,6 +812,7 @@ test("/status shows Blacklisted: 1 after a blacklist add (count is live)", async
   const add = createInteraction({
     commandName: "blacklist",
     subcommand: "add",
+    callerId: OWNER_ID,
     userId: USER_ID,
     roleId: ROLE_ID,
   });

@@ -574,54 +574,26 @@ async function replyText(
   }
 }
 
-function hasManageServer(interaction: ChatInputCommandInteraction): boolean {
-  // Discord sends the member's *effective* permissions in the slash
-  // interaction payload, and ADMINISTRATOR expands to ALL permissions
-  // there — so `has(ManageGuild, false)` is TRUE for any Administrator
-  // on the slash path, even though checkAdmin=false. (The checkAdmin
-  // defence only works against GuildMember.permissions, which holds
-  // literal role bits — the payload does not.) A raw Administrator
-  // must never pass through the Manage Server bit, so exclude them
-  // explicitly. The same conjunction works on the prefix path, where
-  // the fake interaction carries the member's literal role bits
-  // (Administrator is just the 0x8 bit there, so ManageGuild is false
-  // already). Literal Manage Server without Administrator is still a
-  // staff signal.
-  try {
-    const permissions = interaction.memberPermissions;
-    if (!permissions) return false;
-    return Boolean(
-      permissions.has(PermissionFlagsBits.ManageGuild, false) &&
-        !permissions.has(PermissionFlagsBits.Administrator, false),
-    );
-  } catch {
-    return false;
-  }
-}
-
 /**
- * Gate for /fg base and /fg cleanup: the server owner, a holder of
- * the staff admin role, or a member with literal Manage Server.
- * The Discord Administrator permission alone grants nothing (see
- * hasManageServer). Fetch the member fresh: a cached member could still
- * show a staff admin role that was already removed. (Whitelisted
- * members are NOT admitted here. Note the help/handler mismatch, left
- * as is on purpose: help shows fg base and fg cleanup to owner/admin
- * only, but this handler also admits literal Manage Server holders,
- * so they can run commands help does not list them — that is a known
- * open question, not a bug to fix here.)
+ * Gate for the FG admin commands (/fg base, /fg cleanup, /fg vc,
+ * /fg board): the server owner or a holder of the staff admin role.
+ * A member with the literal Manage Server Discord permission grants
+ * nothing on its own — the bot ignores them exactly like any other
+ * non-whitelisted person. The Discord Administrator permission alone
+ * grants nothing either. Fetch the member fresh: a cached member
+ * could still show a staff admin role that was already removed.
+ * (Whitelisted members are NOT admitted here.)
  *
  * An authorisation failure is SILENTLY IGNORED — no reply at all, not
  * even an ephemeral error (see ignoreUnauthorized). The gate is still
  * enforced server-side: ignoring is reply-only and nothing happens.
  */
-async function requireManageServer(
+async function requireBotAdmin(
   interaction: ChatInputCommandInteraction,
 ): Promise<boolean> {
   const guild = interaction.guild!;
   const member = await fetchMemberFresh(guild, interaction.user.id);
   if (member && isBotAdmin(member, guild.ownerId)) return true;
-  if (hasManageServer(interaction)) return true;
   await ignoreUnauthorized(interaction);
   return false;
 }
@@ -783,7 +755,7 @@ async function handleBaseCommand(
   interaction: ChatInputCommandInteraction,
   store: ConfigStore,
 ): Promise<void> {
-  if (!(await requireManageServer(interaction))) return;
+  if (!(await requireBotAdmin(interaction))) return;
   const guild = interaction.guild!;
   const settings = store.get(guild.id);
   const selectedRole = interaction.options.getRole("role", true);
@@ -1581,18 +1553,17 @@ async function handleListCommand(
   // or whitelisted role that was already removed.
   // NOTE: /fg list is deliberately NOT part of the silent-ignore rule
   // (its authorisation failure still replies with this error), and it
-  // is gated to owner / staff admin / Manage Server / whitelisted —
-  // it is not open to everyone. If /fg list is meant to be open to
-  // everyone, that is a separate change to this gate and to help.
+  // is gated to owner / staff admin / whitelisted — it is not open
+  // to everyone. If /fg list is meant to be open to everyone, that is
+  // a separate change to this gate and to help.
   const member = await fetchMemberFresh(guild, interaction.user.id);
   if (
     !isBotAdmin(member, guild.ownerId) &&
-    !hasManageServer(interaction) &&
     !(member && isWhitelisted(member, settings))
   ) {
     await replyText(
       interaction,
-      "Only Manage Server members or whitelisted members can list FG roles.",
+      "Only the server owner, staff admins, or whitelisted members can list FG roles.",
     );
     return;
   }
@@ -1651,7 +1622,7 @@ async function handleCleanupCommand(
   interaction: ChatInputCommandInteraction,
   store: ConfigStore,
 ): Promise<void> {
-  if (!(await requireManageServer(interaction))) return;
+  if (!(await requireBotAdmin(interaction))) return;
   const guild = interaction.guild!;
   const settings = store.get(guild.id);
   const nextSettings = store.get(guild.id);
@@ -3203,13 +3174,13 @@ const FG_BOARD_EMOTES_INPUT_ID = "fg-board-emotes-input";
  * Admin-gated exactly like /fg board setup. The gate runs BEFORE
  * any response: showModal has to be the interaction's first
  * response, so this cannot defer first like setup/off — an
- * unauthorised caller is silently ignored via requireManageServer.
+ * unauthorised caller is silently ignored via requireBotAdmin.
  */
 async function handleBoardEmotesCommand(
   interaction: ChatInputCommandInteraction,
   store: ConfigStore,
 ): Promise<void> {
-  if (!(await requireManageServer(interaction))) return;
+  if (!(await requireBotAdmin(interaction))) return;
   const guild = interaction.guild!;
   // Modals need an interaction: a prefix message has none, so the
   // prefix version (,fg board emotes) cannot open one. The fake
@@ -3312,8 +3283,8 @@ export async function handleBoardEmotesSubmit(
  * /fg board setup [#channel] [timeframe] / /fg board off — the
  * auto-posted leaderboard (Bleed's automation, minimal version:
  * one message, weekly by default). Admin-gated exactly like /fg
- * base: owner, staff admin role, or literal Manage Server.
- * Unauthorised callers are silently ignored. Setup posts the board
+ * base: owner or staff admin role. Unauthorised callers are
+ * silently ignored. Setup posts the board
  * as one public message in the given channel (or this channel),
  * stores its id and timeframe, and turns the 30-second refresh
  * on; re-running setup in another channel, or with a different
@@ -3330,7 +3301,7 @@ async function handleBoardCommand(
   store: ConfigStore,
   activity: ActivityStore,
 ): Promise<void> {
-  if (!(await requireManageServer(interaction))) return;
+  if (!(await requireBotAdmin(interaction))) return;
   const guild = interaction.guild!;
   const action = interaction.options.getSubcommand();
   // The emotes modal must be the interaction's first response, so
@@ -3410,8 +3381,9 @@ async function handleBoardCommand(
  * pages, one per window: page 1 = 1d, page 2 = 7d, page 3 = 14d.
  * Prev/Next buttons flip pages (help-pager pattern, caller-only
  * clicks, buttons disable after 5 minutes and leave the last
- * page visible). Each page shows ONLY that window: Messages,
- * Voice Activity, and Rank in crew.
+ * page visible). Each page shows ONLY that window's Messages and
+ * Voice Activity — but Rank in crew is ALL-TIME on every page
+ * and never resets, so it reads the same on all three pages.
  * No argument = your own card; with @user = that person's card.
  * Messages and voice are per-person across all their FG roles
  * (one person, one count); the FG role shown and the rank inside
@@ -3492,7 +3464,7 @@ function buildMePageEmbed(
     { name: "Messages", value: formatMessageCount(stats.messages) },
     { name: "Voice Activity", value: formatHoursCompact(stats.vcSeconds) },
     {
-      name: "Rank in crew",
+      name: "Rank in crew (all-time)",
       value: crewRank ? `#${crewRank.rank} of ${crewRank.of}` : "Not ranked yet",
     },
   ];
@@ -3541,14 +3513,17 @@ async function handleMeCommand(
     ? roleDisplayName(role)
     : `Deleted role \`${roleId}\``;
   const now = Date.now();
-  const crewRank = activity.getCrewRank(guild.id, roleId, targetId);
   const avatarUrl =
     typeof target.displayAvatarURL === "function"
       ? target.displayAvatarURL()
       : undefined;
   const authorName = memberDisplayName(target);
   // All three pages are computed up front, so flipping pages never
-  // re-reads the store mid-pager.
+  // re-reads the store mid-pager. The counts are scoped to each
+  // page's window, but the crew rank is ALL-TIME on every page and
+  // never resets: a member with no activity in the window still
+  // shows their all-time rank (or "Not ranked yet" if they have
+  // never had activity for the crew).
   const pages = FG_ME_WINDOWS.map((window, page) => {
     const dates = rangeDates(now, window.days);
     return buildMePageEmbed(
@@ -3557,7 +3532,7 @@ async function handleMeCommand(
       avatarUrl,
       page,
       activity.getUserRangeStatsAllRoles(guild.id, targetId, dates),
-      crewRank,
+      activity.getCrewRank(guild.id, roleId, targetId),
     );
   });
   let currentPage = 0;
@@ -3888,9 +3863,9 @@ async function handleVcCommand(
   store: ConfigStore,
   activity: ActivityStore,
 ): Promise<void> {
-  // Admin-gated exactly like /fg base: owner, staff admin role, or
-  // literal Manage Server. Unauthorised callers are silently ignored.
-  if (!(await requireManageServer(interaction))) return;
+  // Admin-gated exactly like /fg base: owner or staff admin role.
+  // Unauthorised callers are silently ignored.
+  if (!(await requireBotAdmin(interaction))) return;
   const guild = interaction.guild!;
   const action = interaction.options.getSubcommand();
   // Creating/deleting channels can take longer than Discord's

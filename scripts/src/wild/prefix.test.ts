@@ -557,7 +557,7 @@ test("parsePrefixMessage parses ,main <name> as fg main", () => {
 
 test(",guard routes to the same handler as /protect and deletes the command", async () => {
   const config = createStore();
-  const { message, sent } = createMessage({ content: ",guard <@&444444444444444444>" });
+  const { message, sent } = createMessage({ content: ",guard <@&444444444444444444>", authorId: OWNER_ID });
 
   assert.equal(await handlePrefixMessage(message, config.store), true);
 
@@ -565,6 +565,23 @@ test(",guard routes to the same handler as /protect and deletes the command", as
   assert.equal(sent.length, 1);
   assert.match(sentTextOf(sent[0]), /now protected/i);
   assert.equal(sent[0].deleted, false, "success replies stay");
+});
+
+test(",guard by a literal Manage Server holder is silently ignored", async () => {
+  // The prefix path carries the member's literal role bits, and the
+  // mock grants Manage Server by default — a holder used to run
+  // ,guard; now the bot ignores them like any non-whitelisted
+  // person: no reply, command message still deleted.
+  const config = createStore();
+  const created = createMessage({
+    content: ",guard <@&444444444444444444>",
+  });
+
+  assert.equal(await handlePrefixMessage(created.message, config.store), true);
+
+  assert.deepEqual(config.getSettings().protectedRoleIds, []);
+  assert.deepEqual(visibleSent(created.sent), []);
+  assert.equal(created.commandDeleted, true);
 });
 
 test(",guard by a non-whitelisted admin is silently ignored", async () => {
@@ -605,23 +622,23 @@ test(",guard by an authorised caller still works", async () => {
 
 test(",whitelist toggles a user and a role", async () => {
   const config = createStore();
-  const addUser = createMessage({ content: ",whitelist <@222222222222222222>" });
+  const addUser = createMessage({ content: ",whitelist <@222222222222222222>", authorId: OWNER_ID });
   await handlePrefixMessage(addUser.message, config.store);
   assert.deepEqual(config.getSettings().allowedUserIds, [USER_ID]);
 
-  const addRole = createMessage({ content: ",whitelist <@&444444444444444444>" });
+  const addRole = createMessage({ content: ",whitelist <@&444444444444444444>", authorId: OWNER_ID });
   await handlePrefixMessage(addRole.message, config.store);
   assert.deepEqual(config.getSettings().allowedRoleIds, [ROLE_ID]);
 
   // A raw id that is not a role is treated as a user.
-  const rawUser = createMessage({ content: ",whitelist 333333333333333333" });
+  const rawUser = createMessage({ content: ",whitelist 333333333333333333", authorId: OWNER_ID });
   await handlePrefixMessage(rawUser.message, config.store);
   assert.deepEqual(config.getSettings().allowedUserIds, [USER_ID, OTHER_ID]);
 });
 
 test(",whitelist refuses the built-in user and role", async () => {
   const config = createStore();
-  const user = createMessage({ content: ",whitelist <@763299524789141525>" });
+  const user = createMessage({ content: ",whitelist <@763299524789141525>", authorId: OWNER_ID });
   await handlePrefixMessage(user.message, config.store);
   assert.equal(config.getSaveCount(), 0);
   assert.deepEqual(config.getSettings().allowedUserIds, []);
@@ -630,6 +647,7 @@ test(",whitelist refuses the built-in user and role", async () => {
 
   const role = createMessage({
     content: ",whitelist <@&1574497192390033438>",
+    authorId: OWNER_ID,
     roles: [{ id: "1574497192390033438" }],
   });
   await handlePrefixMessage(role.message, config.store);
@@ -642,7 +660,7 @@ test(",status sends the colorless embed and ,logchannel off turns alerts off", a
   const config = createStore(
     makeSettings({ protectedRoleIds: [ROLE_ID], logChannelId: CHANNEL_ID }),
   );
-  const status = createMessage({ content: ",status" });
+  const status = createMessage({ content: ",status", authorId: OWNER_ID });
   await handlePrefixMessage(status.message, config.store);
   assert.equal(status.sent.length, 1);
   assert.equal(status.sent[0].embeds?.[0].toJSON().color, undefined); // No color set.
@@ -657,7 +675,7 @@ test(",status sends the colorless embed and ,logchannel off turns alerts off", a
   assert.ok(`Protected roles (1)` in statusFields);
   assert.equal(statusFields["Bot"], "Ready");
 
-  const setup = createMessage({ content: ",logchannel off" });
+  const setup = createMessage({ content: ",logchannel off", authorId: OWNER_ID });
   await handlePrefixMessage(setup.message, config.store);
   assert.equal(config.getSettings().logChannelId, null);
   assert.match(sentTextOf(setup.sent[0]), /Alerts are turned off/i);
@@ -1329,6 +1347,7 @@ test(",blacklist add/remove/list parse and route to the same handlers", async ()
 
   const add = createMessage({
     content: ",blacklist add <@222222222222222222> <@&444444444444444444>",
+    authorId: OWNER_ID,
   });
   await handlePrefixMessage(add.message, config.store);
   assert.deepEqual(config.getSettings().blacklist, { [USER_ID]: [ROLE_ID] });
@@ -1336,6 +1355,7 @@ test(",blacklist add/remove/list parse and route to the same handlers", async ()
 
   const list = createMessage({
     content: ",blacklist list",
+    authorId: OWNER_ID,
     roles: [{ id: ROLE_ID }],
   });
   await handlePrefixMessage(list.message, config.store);
@@ -1353,6 +1373,7 @@ test(",blacklist add/remove/list parse and route to the same handlers", async ()
 
   const remove = createMessage({
     content: ",blacklist remove <@222222222222222222> <@&444444444444444444>",
+    authorId: OWNER_ID,
   });
   await handlePrefixMessage(remove.message, config.store);
   assert.deepEqual(config.getSettings().blacklist, {});
@@ -1362,6 +1383,7 @@ test(",blacklist add for an unprotected role errors", async () => {
   const config = createStore();
   const { message, sent } = createMessage({
     content: ",blacklist add <@222222222222222222> <@&444444444444444444>",
+    authorId: OWNER_ID,
   });
 
   await handlePrefixMessage(message, config.store);
@@ -1417,12 +1439,12 @@ test("bare ,fg and ,blacklist point at help instead of a usage wall", async () =
 
 test(",whitelist on the prefix path says the name, never [object Object]", async () => {
   const config = createStore();
-  const addUser = createMessage({ content: ",whitelist <@222222222222222222>" });
+  const addUser = createMessage({ content: ",whitelist <@222222222222222222>", authorId: OWNER_ID });
   await handlePrefixMessage(addUser.message, config.store);
   assert.match(sentTextOf(addUser.sent[0]), /Alex is now whitelisted/i);
   assert.doesNotMatch(sentTextOf(addUser.sent[0]), /\[object Object\]/);
 
-  const addRole = createMessage({ content: ",whitelist <@&444444444444444444>" });
+  const addRole = createMessage({ content: ",whitelist <@&444444444444444444>", authorId: OWNER_ID });
   await handlePrefixMessage(addRole.message, config.store);
   assert.match(sentTextOf(addRole.sent[0]), /Role is now whitelisted/i);
   assert.doesNotMatch(sentTextOf(addRole.sent[0]), /\[object Object\]/);
@@ -1987,6 +2009,7 @@ test(",fg vc off disables the rotation from the prefix form", async () => {
   );
   const { message, sent } = createMessage({
     content: ",fg vc off",
+    authorId: OWNER_ID,
     roles: [{ id: FG_ROLE_ID }],
   });
   assert.equal(await handlePrefixMessage(message, config.store), true);

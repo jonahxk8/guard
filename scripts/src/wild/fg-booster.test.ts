@@ -2354,7 +2354,7 @@ test("/fg list shows FG roles with owners in a colorless embed", async () => {
     makeSettings({ fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID } }),
   );
   const { guild } = createGuild({ roles: [makeRole(FG_ROLE_ID, "My FG", 9)] });
-  const { interaction, replies, editReplies, defers } = createInteraction({ action: "list" });
+  const { interaction, replies, editReplies, defers } = createInteraction({ action: "list", userId: OWNER_ID });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
@@ -2400,7 +2400,7 @@ test("/fg cleanup removes FG roles whose owner left", async () => {
     roles: [fgRole],
     missingMemberIds: [OTHER_ID],
   });
-  const { interaction, defers, editReplies } = createInteraction({ action: "cleanup" });
+  const { interaction, defers, editReplies } = createInteraction({ action: "cleanup", userId: OWNER_ID });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
@@ -2434,7 +2434,7 @@ test("/fg cleanup does not delete a role when the owner fetch fails transiently"
     roles: [fgRole],
     fetchMemberErrors: { [OTHER_ID]: new Error("Service Unavailable") },
   });
-  const { interaction, editReplies } = createInteraction({ action: "cleanup" });
+  const { interaction, editReplies } = createInteraction({ action: "cleanup", userId: OWNER_ID });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
@@ -2467,7 +2467,7 @@ test("/fg cleanup deletes the role when the owner fetch is a 10007 Unknown Membe
       [OTHER_ID]: Object.assign(new Error("Unknown Member"), { code: 10007 }),
     },
   });
-  const { interaction, editReplies } = createInteraction({ action: "cleanup" });
+  const { interaction, editReplies } = createInteraction({ action: "cleanup", userId: OWNER_ID });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
@@ -2502,7 +2502,7 @@ test("/fg cleanup keeps the role registered when Discord refuses to delete it", 
     roles: [fgRole],
     missingMemberIds: [OTHER_ID],
   });
-  const { interaction, editReplies } = createInteraction({ action: "cleanup" });
+  const { interaction, editReplies } = createInteraction({ action: "cleanup", userId: OWNER_ID });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
@@ -2672,15 +2672,16 @@ test("/fg base by a Discord Administrator is silently ignored (real expanded pay
   assert.equal(deletes.length, 1);
 });
 
-test("/fg base by a literal Manage Server holder works", async () => {
-  // The Administrator exclusion must not break the real Manage Server
-  // path: a member with literal Manage Server (and no Administrator)
-  // still passes. Modelled with a real bitfield, as Discord sends it.
+test("/fg base by a literal Manage Server holder is silently ignored", async () => {
+  // A member with literal Manage Server (and no Administrator) used
+  // to pass the old gate; now they are ignored exactly like any
+  // other non-whitelisted person. Modelled with a real bitfield, as
+  // Discord sends it.
   const config = createStore();
   const { guild } = createGuild({
     roles: [makeRole(BASE_ROLE_ID, "FG Base", 10)],
   });
-  const { interaction, replies, defers } = createInteraction({
+  const { interaction, replies, defers, deletes } = createInteraction({
     action: "base",
     roleId: BASE_ROLE_ID,
     memberPermissionsOverride: new PermissionsBitField(
@@ -2690,9 +2691,10 @@ test("/fg base by a literal Manage Server holder works", async () => {
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
-  assert.equal(config.getSettings().fgBaseRoleId, BASE_ROLE_ID);
-  assert.deepEqual(defers, []);
-  assert.match(replyTextOf(replies[0]), /base role/i);
+  assert.equal(config.getSettings().fgBaseRoleId, null);
+  assert.deepEqual(replies, []);
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  assert.equal(deletes.length, 1);
 });
 
 test("/fg auth add by a non-whitelisted admin with no FG role is silently ignored", async () => {
@@ -2764,9 +2766,9 @@ test("/fg list by a non-whitelisted admin still replies with the error (not igno
   // SCOPE BOUNDARY: /fg list is deliberately NOT part of the
   // silent-ignore rule — its authorisation failure still replies.
   // NOTE: the handler also still GATES /fg list (owner / staff admin
-  // / Manage Server / whitelisted only), so a non-whitelisted admin
-  // does not see the list. If /fg list is meant to be open to
-  // everyone, that is a separate change to this gate and to help.
+  // / whitelisted only), so a non-whitelisted admin does not see the
+  // list. If /fg list is meant to be open to everyone, that is a
+  // separate change to this gate and to help.
   const config = createStore(
     makeSettings({ fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID } }),
   );
@@ -2783,7 +2785,7 @@ test("/fg list by a non-whitelisted admin still replies with the error (not igno
   assert.deepEqual(defers, []);
   assert.match(
     replyTextOf(replies[0]),
-    /Only Manage Server members or whitelisted members can list FG roles/i,
+    /Only the server owner, staff admins, or whitelisted members can list FG roles/i,
   );
 });
 
@@ -3519,12 +3521,11 @@ test("/fg kick keeps the crew's points", async () => {
   const activity = new ActivityStore(null);
   const now = Date.now();
   activity.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, now, "kick-points-1");
-  const before = activity.getTopCrewsByStat(
+  const before = activity.getTopCrewsInRange(
     GUILD_ID,
     [FG_ROLE_ID],
     10,
     rangeDates(now, 1),
-    "messages",
   );
   assert.equal(before[0]?.messages, 1);
 
@@ -3535,12 +3536,11 @@ test("/fg kick keeps the crew's points", async () => {
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
 
   // Past activity is never rewritten: the crew keeps the point.
-  const after = activity.getTopCrewsByStat(
+  const after = activity.getTopCrewsInRange(
     GUILD_ID,
     [FG_ROLE_ID],
     10,
     rangeDates(now, 1),
-    "messages",
   );
   assert.equal(after[0]?.messages, 1);
 });
@@ -4994,7 +4994,7 @@ test("/fg cleanup repairs mains of removed roles", async () => {
     // object for any id unless missingMemberIds lists it.
     missingMemberIds: [OTHER_ID],
   });
-  const { interaction } = createInteraction({ action: "cleanup" });
+  const { interaction } = createInteraction({ action: "cleanup", userId: OWNER_ID });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
@@ -5743,7 +5743,7 @@ test("/fg me opens on the 1d page with the role, avatar, and window footer", asy
   assert.deepEqual(replyFieldNamesOf(replies[0]), [
     "Messages",
     "Voice Activity",
-    "Rank in crew",
+    "Rank in crew (all-time)",
   ]);
   assert.doesNotMatch(JSON.stringify(replies[0]), /Created On|Joined On|Top Channels|Charts|Server Lookback|▁|▂/);
   assert.doesNotMatch(JSON.stringify(embedFieldsOf(replies[0])), /<#|<@/);
@@ -5751,7 +5751,7 @@ test("/fg me opens on the 1d page with the role, avatar, and window footer", asy
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
   assert.equal(value("Messages"), "2 messages");
   assert.equal(value("Voice Activity"), "0h");
-  assert.equal(value("Rank in crew"), "#1 of 1");
+  assert.equal(value("Rank in crew (all-time)"), "#1 of 1");
   // Page 1 has only Next.
   assert.deepEqual(
     replyButtonsOf(replies[0]).map((button) => button.label),
@@ -5806,6 +5806,58 @@ test("/fg me pages flip with Prev/Next and show each window's numbers", async ()
   await collector.fireCollect(prev);
   assert.equal(embedFooterOf(prev.updates[0]), "7d — Page 2/3");
   assert.equal(fieldsOf(prev.updates[0])("Messages"), "5 messages");
+});
+
+test("/fg me Rank in crew is all-time on every page and never resets", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  getMember(OTHER_ID);
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  // OTHER banked 10 messages 10 days ago; MEMBER has 3 today.
+  // All-time OTHER (10) beats MEMBER (3), so MEMBER is #2 of 2 on
+  // every page — even the 1d page, where OTHER has no activity.
+  for (let i = 0; i < 10; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, now - 10 * DAY_MS, `wrank-other-${i}`, BOARD_TEXT_CHANNEL_ID);
+  }
+  for (let i = 0; i < 3; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `wrank-me-${i}`, BOARD_TEXT_CHANNEL_ID);
+  }
+
+  const { interaction, replies, collector } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const fieldsOf = (reply: Reply) => {
+    const fields = embedFieldsOf(reply);
+    return (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  };
+  // 1d: only MEMBER has activity in the window, but the rank is
+  // all-time, so OTHER's old messages still count against them.
+  assert.equal(embedFooterOf(replies[0]), "1d — Page 1/3");
+  assert.equal(fieldsOf(replies[0])("Messages"), "3 messages");
+  assert.equal(fieldsOf(replies[0])("Rank in crew (all-time)"), "#2 of 2");
+
+  const next = makeButton(`fg-me:${MEMBER_ID}:next`, MEMBER_ID);
+  await collector.fireCollect(next);
+  // 7d: same all-time rank, even though OTHER's messages are
+  // still outside the window.
+  assert.equal(embedFooterOf(next.updates[0]), "7d — Page 2/3");
+  assert.equal(fieldsOf(next.updates[0])("Rank in crew (all-time)"), "#2 of 2");
+
+  const nextAgain = makeButton(`fg-me:${MEMBER_ID}:next`, MEMBER_ID);
+  await collector.fireCollect(nextAgain);
+  // 14d: same rank again — it never resets.
+  assert.equal(embedFooterOf(nextAgain.updates[0]), "14d — Page 3/3");
+  assert.equal(fieldsOf(nextAgain.updates[0])("Messages"), "3 messages");
+  assert.equal(fieldsOf(nextAgain.updates[0])("Rank in crew (all-time)"), "#2 of 2");
 });
 
 test("/fg me pager rejects another user's button press", async () => {
@@ -5942,7 +5994,7 @@ test("/fg me @user shows that person's board, ranked against everyone", async ()
   assert.equal(embedFooterOf(replies[0]), "1d — Page 1/3");
   const fields = embedFieldsOf(replies[0]);
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
-  assert.equal(value("Rank in crew"), "#2 of 2");
+  assert.equal(value("Rank in crew (all-time)"), "#2 of 2");
   assert.equal(value("Messages"), "3 messages");
   assert.equal(value("Voice Activity"), "0h");
   assert.doesNotMatch(JSON.stringify(fields), /<#|<@/);
@@ -5983,9 +6035,9 @@ test("/fg me with no activity shows zeros and no rank yet", async () => {
   assert.deepEqual(replyFieldNamesOf(replies[0]), [
     "Messages",
     "Voice Activity",
-    "Rank in crew",
+    "Rank in crew (all-time)",
   ]);
-  assert.equal(value("Rank in crew"), "Not ranked yet");
+  assert.equal(value("Rank in crew (all-time)"), "Not ranked yet");
   assert.equal(value("Messages"), "0 messages");
   assert.equal(value("Voice Activity"), "0h");
 });
@@ -6076,7 +6128,7 @@ test("/fg cleanup prunes authorisations for FG owners sharing someone else's rol
   const fgRole = makeRole(FG_ROLE_ID, "My FG", 9);
   const otherRole = makeRole(SECOND_FG_ROLE_ID, "Other FG", 8);
   const { guild } = createGuild({ roles: [fgRole, otherRole] });
-  const { interaction, editReplies } = createInteraction({ action: "cleanup" });
+  const { interaction, editReplies } = createInteraction({ action: "cleanup", userId: OWNER_ID });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
@@ -6428,7 +6480,7 @@ test("/fg me shows the owned FG role when the member holds two", async () => {
   // The board is for the owned role ("Other FG"), not the first held.
   assert.equal(embedTitleOf(replies[0]), "Other FG");
   assert.equal(value("Messages"), "3 messages");
-  assert.equal(value("Rank in crew"), "#1 of 1");
+  assert.equal(value("Rank in crew (all-time)"), "#1 of 1");
 });
 
 test("/fg me shows the lowest held FG role when the member owns none", async () => {

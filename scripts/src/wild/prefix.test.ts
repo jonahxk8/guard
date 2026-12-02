@@ -1489,12 +1489,22 @@ test(",fg top shows the ranked crews from the prefix form", async () => {
   const embed = sent[0].embeds?.[0]?.toJSON() as {
     title?: string;
     description?: string;
+    fields?: Array<{ name: string; value: string }>;
+    footer?: { text?: string };
   };
   assert.equal(embed.title, "Top FG roles");
-  assert.match(embed.description ?? "", /^1\. Role — 5 pts \(5 messages, 0 min in VC\)$/);
+  assert.equal(embed.footer?.text, "Server Lookback: Last 14 days");
+  assert.match(
+    embed.fields?.find((field) => field.name === "Top 10 crews — all time")?.value ?? "",
+    /^1\. Role — 5 pts \(5 messages, 0 min in VC\)$/,
+  );
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Top Message Crews")?.value,
+    "1. Role — 5 messages",
+  );
 });
 
-test(",fg me shows your own card from the prefix form", async () => {
+test(",fg me shows your own board from the prefix form", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: {
@@ -1522,15 +1532,23 @@ test(",fg me shows your own card from the prefix form", async () => {
   const embed = sent[0].embeds?.[0]?.toJSON() as {
     title?: string;
     fields?: Array<{ name: string; value: string }>;
+    author?: { name?: string };
+    footer?: { text?: string };
   };
-  assert.equal(embed.title, "Stats for Alex");
+  // The prefix harness role is named "Role"; its members have no
+  // createdAt/joinedAt, so the board omits both date lines.
+  assert.equal(embed.title, "Role");
+  assert.equal(embed.author?.name, "Alex");
+  assert.equal(embed.footer?.text, "Server Lookback: Last 14 days");
   assert.equal(
-    embed.fields?.find((field) => field.name === "Today")?.value,
-    "3 messages, 0 min in VC",
+    embed.fields?.find((field) => field.name === "Messages")?.value,
+    "1d 3 messages\n7d 3 messages\n14d 3 messages",
   );
+  assert.equal(embed.fields?.find((field) => field.name === "Created On"), undefined);
+  assert.equal(embed.fields?.find((field) => field.name === "Joined On"), undefined);
 });
 
-test(",fg me @user shows that person's card from the prefix form", async () => {
+test(",fg me @user shows that person's board from the prefix form", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: {
@@ -1558,11 +1576,13 @@ test(",fg me @user shows that person's card from the prefix form", async () => {
   const embed = sent[0].embeds?.[0]?.toJSON() as {
     title?: string;
     fields?: Array<{ name: string; value: string }>;
+    author?: { name?: string };
   };
-  assert.equal(embed.title, "Stats for Sam");
+  assert.equal(embed.title, "Role");
+  assert.equal(embed.author?.name, "Sam");
   assert.equal(
-    embed.fields?.find((field) => field.name === "Today")?.value,
-    "4 messages, 0 min in VC",
+    embed.fields?.find((field) => field.name === "Messages")?.value,
+    "1d 4 messages\n7d 4 messages\n14d 4 messages",
   );
 });
 

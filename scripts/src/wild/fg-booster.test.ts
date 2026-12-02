@@ -237,6 +237,18 @@ function createGuild(options: {
    * are the same ("Alex" / "Sam" / "Owner").
    */
   memberDisplayNames?: Record<string, string>;
+  /** Channels the guild has, for the boards' top-channel lines. */
+  channels?: Array<{ id: string; name: string }>;
+  /**
+   * A member's account creation / server join dates (Statbot's
+   * Created On / Joined On). Defaults: created 2020-10-07, joined
+   * 2026-11-19. Pass null for either to model unavailable data —
+   * the board omits that line instead of showing a wrong date.
+   */
+  memberDates?: Record<
+    string,
+    { createdAt?: Date | null; joinedAt?: Date | null }
+  >;
 }) {
   const rolesCache = new Map<string, MockRole>(
     (options.roles ?? []).map((role) => [role.id, role]),
@@ -266,6 +278,7 @@ function createGuild(options: {
       const held = new Set(options.memberRoleIds?.[memberId] ?? []);
       const isAdmin = (options.adminMemberIds ?? []).includes(memberId);
       const sentDMs: Reply[] = [];
+      const dates = options.memberDates?.[memberId];
       members.set(memberId, {
         id: memberId,
         permissions: {
@@ -289,7 +302,15 @@ function createGuild(options: {
               : memberId === OTHER_ID
                 ? "Sam"
                 : "Owner",
+          createdAt:
+            dates?.createdAt === undefined
+              ? new Date(Date.UTC(2020, 9, 7))
+              : dates.createdAt,
         },
+        joinedAt:
+          dates?.joinedAt === undefined
+            ? new Date(Date.UTC(2026, 10, 19))
+            : dates.joinedAt,
         sentDMs,
         send: async (dm: Reply) => {
           if ((options.failSendMemberIds ?? []).includes(memberId)) {
@@ -331,6 +352,14 @@ function createGuild(options: {
         return getMember(typeof arg === "string" ? arg : (arg.user ?? ""));
       },
       fetchMe: async () => botMember,
+    },
+    channels: {
+      cache: new Map(
+        (options.channels ?? []).map((channel) => [
+          channel.id,
+          { id: channel.id, name: channel.name },
+        ]),
+      ),
     },
     roles: {
       cache: rolesCache,
@@ -4201,6 +4230,9 @@ test("/fg cleanup repairs mains of removed roles", async () => {
 const DAY_MS = 24 * 60 * 60 * 1_000;
 /** Noon UTC today: VC credits seeded from here never cross midnight. */
 const NOON_TODAY = Date.now() - (Date.now() % DAY_MS) + 12 * 60 * 60 * 1_000;
+/** Channels the board tests resolve top-channel lines against. */
+const BOARD_TEXT_CHANNEL_ID = "121212121212121212";
+const BOARD_VC_CHANNEL_ID = "131313131313131313";
 
 function fgRoleAccess(): GuildSettings["fgRoles"][string] {
   return { assignUserIds: [], assignRoleIds: [], shareUserIds: [], shareRoleIds: [] };
@@ -4223,7 +4255,28 @@ function embedTitleOf(reply: Reply): string {
   return embed?.title ?? "";
 }
 
-test("/fg top ranks crews by total score with messages and VC shown separately, capped at 10", async () => {
+function embedAuthorOf(reply: Reply): string {
+  const embed = reply.embeds?.[0]?.toJSON() as
+    | { author?: { name?: string } }
+    | undefined;
+  return embed?.author?.name ?? "";
+}
+
+function embedThumbnailOf(reply: Reply): string {
+  const embed = reply.embeds?.[0]?.toJSON() as
+    | { thumbnail?: { url?: string } }
+    | undefined;
+  return embed?.thumbnail?.url ?? "";
+}
+
+function embedFooterOf(reply: Reply): string {
+  const embed = reply.embeds?.[0]?.toJSON() as
+    | { footer?: { text?: string } }
+    | undefined;
+  return embed?.footer?.text ?? "";
+}
+
+test("/fg top shows the 14-day top-3 lists and the all-time top-10 drill-down", async () => {
   const roleIds = Array.from({ length: 12 }, (_, i) => `6000000000000000${String(i).padStart(2, "0")}`);
   const fgRoles: GuildSettings["fgRoles"] = {};
   const fgRoleOwners: Record<string, string> = {};
@@ -4233,15 +4286,21 @@ test("/fg top ranks crews by total score with messages and VC shown separately, 
     return makeRole(roleId, `Crew ${i}`, 9);
   });
   const config = createStore(makeSettings({ fgRoles, fgRoleOwners }));
-  const { guild } = createGuild({ roles });
+  const { guild } = createGuild({
+    roles,
+    channels: [
+      { id: BOARD_TEXT_CHANNEL_ID, name: "general" },
+      { id: BOARD_VC_CHANNEL_ID, name: "lounge" },
+    ],
+  });
   const activity = new ActivityStore(null);
   const now = NOON_TODAY;
   for (let i = 0; i < 12; i++) {
     for (let m = 0; m < i; m++) {
-      activity.recordMessage(GUILD_ID, roleIds[i], MEMBER_ID, now, `top-${i}-${m}`);
+      activity.recordMessage(GUILD_ID, roleIds[i], MEMBER_ID, now, `top-${i}-${m}`, BOARD_TEXT_CHANNEL_ID);
     }
     if (i % 2 === 0) {
-      activity.creditVc(GUILD_ID, roleIds[i], MEMBER_ID, now, now + 60_000);
+      activity.creditVc(GUILD_ID, roleIds[i], MEMBER_ID, now, now + 60_000, BOARD_VC_CHANNEL_ID);
     }
   }
   const { interaction, replies } = createInteraction({ action: "top" });
@@ -4250,12 +4309,81 @@ test("/fg top ranks crews by total score with messages and VC shown separately, 
   assert.equal(replies.length, 1);
   assert.equal(replies[0].ephemeral, true);
   assert.equal(embedTitleOf(replies[0]), "Top FG roles");
-  const lines = embedDescriptionOf(replies[0]).split("\n");
-  assert.equal(lines.length, 10);
-  // Role 10 leads: 10 messages + 60 VC seconds (2 pts) = 12 points.
-  assert.match(lines[0], /^1\. Crew 10 — 12 pts \(10 messages, 1 min in VC\)$/);
-  assert.match(lines[1], /^2\. Crew 11 — 11 pts \(11 messages, 0 min in VC\)$/);
-  assert.doesNotMatch(embedDescriptionOf(replies[0]), /<@/);
+  assert.equal(embedFooterOf(replies[0]), "Server Lookback: Last 14 days");
+  const fields = embedFieldsOf(replies[0]);
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  // Messages in the last 14 days: Crew 11 (11), Crew 10 (10), Crew 9 (9).
+  assert.equal(
+    value("Top Message Crews"),
+    "1. Crew 11 — 11 messages\n2. Crew 10 — 10 messages\n3. Crew 9 — 9 messages",
+  );
+  // Voice in the last 14 days: even crews have 1 min each; ties break on messages.
+  assert.equal(
+    value("Top Voice Crews"),
+    "1. Crew 10 — 0.02 hours\n2. Crew 8 — 0.02 hours\n3. Crew 6 — 0.02 hours",
+  );
+  // All 66 messages went to #general; all 6 VC minutes to lounge.
+  assert.equal(
+    value("Top Message Channels"),
+    `1. <#${BOARD_TEXT_CHANNEL_ID}> — 66 messages`,
+  );
+  assert.equal(value("Top Voice Channels"), "1. lounge — 0.10 hours");
+  // The drill-down is all-time: Crew 10 leads (12 pts), Crew 11 next (11).
+  const top10 = value("Top 10 crews — all time").split("\n");
+  assert.equal(top10.length, 10);
+  assert.match(top10[0], /^1\. Crew 10 — 12 pts \(10 messages, 1 min in VC\)$/);
+  assert.match(top10[1], /^2\. Crew 11 — 11 pts \(11 messages, 0 min in VC\)$/);
+  assert.doesNotMatch(JSON.stringify(fields), /<@/);
+});
+
+test("/fg top shows 'No activity yet.' for the voice lists when only messages exist", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    channels: [{ id: BOARD_TEXT_CHANNEL_ID, name: "general" }],
+  });
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  for (let i = 0; i < 5; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `top-msg-${i}`, BOARD_TEXT_CHANNEL_ID);
+  }
+  const { interaction, replies } = createInteraction({ action: "top" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const fields = embedFieldsOf(replies[0]);
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  assert.equal(value("Top Message Crews"), "1. My FG — 5 messages");
+  assert.equal(value("Top Voice Crews"), "No activity yet.");
+  assert.equal(
+    value("Top Message Channels"),
+    `1. <#${BOARD_TEXT_CHANNEL_ID}> — 5 messages`,
+  );
+  assert.equal(value("Top Voice Channels"), "No activity yet.");
+  assert.match(value("Top 10 crews — all time"), /^1\. My FG — 5 pts/);
+});
+
+test("/fg top falls back to the raw channel id when the channel is gone", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild } = createGuild({ roles: [makeRole(FG_ROLE_ID, "My FG", 9)] });
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  for (let i = 0; i < 5; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `top-gone-${i}`, "999999999999999999");
+  }
+  const { interaction, replies } = createInteraction({ action: "top" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const fields = embedFieldsOf(replies[0]);
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  assert.equal(value("Top Message Channels"), "1. #999999999999999999 — 5 messages");
 });
 
 test("/fg top with no activity says so instead of showing an empty board", async () => {
@@ -4272,7 +4400,7 @@ test("/fg top with no activity says so instead of showing an empty board", async
   assert.match(replyTextOf(replies[0]), /No FG activity yet/i);
 });
 
-test("/fg me shows your own card with today, 7-day, and 30-day ranges and your crew rank", async () => {
+test("/fg me shows your own Statbot-style board with 1d/7d/14d ranges and your ranks", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
@@ -4282,42 +4410,122 @@ test("/fg me shows your own card with today, 7-day, and 30-day ranges and your c
   const { guild, getMember } = createGuild({
     roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
     memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+    channels: [
+      { id: BOARD_TEXT_CHANNEL_ID, name: "general" },
+      { id: BOARD_VC_CHANNEL_ID, name: "lounge" },
+    ],
   });
   getMember(MEMBER_ID);
   const activity = new ActivityStore(null);
   const now = NOON_TODAY;
   const seedMessages = (daysAgo: number, count: number) => {
     for (let i = 0; i < count; i++) {
-      activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - daysAgo * DAY_MS, `me-${daysAgo}-${i}`);
+      activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - daysAgo * DAY_MS, `me-${daysAgo}-${i}`, BOARD_TEXT_CHANNEL_ID);
     }
   };
   seedMessages(0, 2);
   seedMessages(5, 3);
   seedMessages(20, 4);
   seedMessages(40, 5);
-  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, now + 120_000);
-  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - 3 * DAY_MS, now - 3 * DAY_MS + 3_600_000);
-  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - 20 * DAY_MS, now - 20 * DAY_MS + 7_200_000);
+  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, now + 120_000, BOARD_VC_CHANNEL_ID);
+  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - 3 * DAY_MS, now - 3 * DAY_MS + 3_600_000, BOARD_VC_CHANNEL_ID);
+  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - 20 * DAY_MS, now - 20 * DAY_MS + 7_200_000, BOARD_VC_CHANNEL_ID);
 
   const { interaction, replies } = createInteraction({ action: "me" });
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
 
   assert.equal(replies.length, 1);
   assert.equal(replies[0].ephemeral, true);
-  assert.equal(embedTitleOf(replies[0]), "Stats for Alex");
+  // The board is titled with the FG role; the author line is the member.
+  assert.equal(embedTitleOf(replies[0]), "My FG");
+  assert.equal(embedAuthorOf(replies[0]), "Alex");
+  assert.match(embedThumbnailOf(replies[0]), /222222222222222222/);
+  assert.equal(embedFooterOf(replies[0]), "Server Lookback: Last 14 days");
   const fields = embedFieldsOf(replies[0]);
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
-  assert.equal(value("FG role"), "My FG");
-  // 14 messages + 182 VC minutes (364 pts) = 378 pts.
-  assert.equal(value("Total"), "378 pts (14 messages, 3h 2m in VC)");
+  assert.equal(value("Created On"), "October 7, 2020");
+  assert.equal(value("Joined On"), "November 19, 2026");
+  assert.equal(value("Server Ranks"), "Message #1\nVoice #1");
   assert.equal(value("Rank in crew"), "#1 of 1");
-  assert.equal(value("Today"), "2 messages, 2 min in VC");
-  assert.equal(value("Last 7 days"), "5 messages, 1h 2m in VC");
-  assert.equal(value("Last 30 days"), "9 messages, 3h 2m in VC");
+  assert.equal(value("Messages"), "1d 2 messages\n7d 5 messages\n14d 5 messages");
+  assert.equal(value("Voice Activity"), "1d 0.03 hours\n7d 1.03 hours\n14d 1.03 hours");
+  assert.equal(
+    value("Top Channels"),
+    `<#${BOARD_TEXT_CHANNEL_ID}> — 5 messages\nlounge — 1.03 hours`,
+  );
+  // Messages sparkline: 3 messages 5 days ago, 2 today.
+  // Voice sparkline: 1 hour 3 days ago, 2 minutes today.
+  assert.equal(value("Charts"), "Messages\n▁▁▁▁▁▁▁▁█▁▁▁▁▆\nVoice\n▁▁▁▁▁▁▁▁▁▁█▁▁▁");
   assert.doesNotMatch(JSON.stringify(fields), /<@/);
 });
 
-test("/fg me @user shows that person's card, with their rank among the crew", async () => {
+test("/fg me formats big counts Statbot-style and hours to two decimals", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+    channels: [
+      { id: BOARD_TEXT_CHANNEL_ID, name: "general" },
+      { id: BOARD_VC_CHANNEL_ID, name: "lounge" },
+    ],
+  });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  for (let i = 0; i < 1510; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `me-k-${i}`, BOARD_TEXT_CHANNEL_ID);
+  }
+  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, now + 21_780_000, BOARD_VC_CHANNEL_ID);
+  const { interaction, replies } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const fields = embedFieldsOf(replies[0]);
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  assert.equal(
+    value("Messages"),
+    "1d 1.51k messages\n7d 1.51k messages\n14d 1.51k messages",
+  );
+  assert.equal(
+    value("Voice Activity"),
+    "1d 6.05 hours\n7d 6.05 hours\n14d 6.05 hours",
+  );
+  assert.equal(
+    value("Top Channels"),
+    `<#${BOARD_TEXT_CHANNEL_ID}> — 1.51k messages\nlounge — 6.05 hours`,
+  );
+});
+
+test("/fg me omits Created On and Joined On when the dates are unavailable", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+    memberDates: { [MEMBER_ID]: { createdAt: null, joinedAt: null } },
+  });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  const { interaction, replies } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const fields = embedFieldsOf(replies[0]);
+  assert.equal(fields.find((field) => field.name === "Created On"), undefined);
+  assert.equal(fields.find((field) => field.name === "Joined On"), undefined);
+  // The board still shows everything else.
+  assert.equal(
+    fields.find((field) => field.name === "Messages")?.value,
+    "1d 0 messages\n7d 0 messages\n14d 0 messages",
+  );
+});
+
+test("/fg me @user shows that person's board, ranked against everyone", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
@@ -4327,25 +4535,33 @@ test("/fg me @user shows that person's card, with their rank among the crew", as
   const { guild, getMember } = createGuild({
     roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
     memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+    channels: [{ id: BOARD_TEXT_CHANNEL_ID, name: "general" }],
   });
   getMember(MEMBER_ID);
   getMember(OTHER_ID);
   const activity = new ActivityStore(null);
   const now = NOON_TODAY;
   for (let i = 0; i < 10; i++) {
-    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `rank-me-${i}`);
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `rank-me-${i}`, BOARD_TEXT_CHANNEL_ID);
   }
   for (let i = 0; i < 3; i++) {
-    activity.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, now, `rank-other-${i}`);
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, now, `rank-other-${i}`, BOARD_TEXT_CHANNEL_ID);
   }
   const { interaction, replies } = createInteraction({ action: "me", memberId: OTHER_ID });
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
 
-  assert.equal(embedTitleOf(replies[0]), "Stats for Sam");
+  assert.equal(embedTitleOf(replies[0]), "My FG");
+  assert.equal(embedAuthorOf(replies[0]), "Sam");
+  assert.equal(embedFooterOf(replies[0]), "Server Lookback: Last 14 days");
   const fields = embedFieldsOf(replies[0]);
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  assert.equal(value("Server Ranks"), "Message #2\nVoice —");
   assert.equal(value("Rank in crew"), "#2 of 2");
-  assert.equal(value("Today"), "3 messages, 0 min in VC");
+  assert.equal(value("Messages"), "1d 3 messages\n7d 3 messages\n14d 3 messages");
+  assert.equal(value("Voice Activity"), "1d 0.00 hours\n7d 0.00 hours\n14d 0.00 hours");
+  assert.equal(value("Top Channels"), `<#${BOARD_TEXT_CHANNEL_ID}> — 3 messages`);
+  assert.equal(value("Charts"), "Messages\n▁▁▁▁▁▁▁▁▁▁▁▁▁█\nVoice\n▁▁▁▁▁▁▁▁▁▁▁▁▁▁");
+  assert.doesNotMatch(JSON.stringify(fields), /<@/);
 });
 
 test("/fg me errors plainly when the person holds no FG role", async () => {
@@ -4380,9 +4596,12 @@ test("/fg me with no activity shows zeros and no rank yet", async () => {
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
   const fields = embedFieldsOf(replies[0]);
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
-  assert.equal(value("Total"), "0 pts (0 messages, 0 min in VC)");
+  assert.equal(value("Server Ranks"), "Message —\nVoice —");
   assert.equal(value("Rank in crew"), "Not ranked yet");
-  assert.equal(value("Today"), "0 messages, 0 min in VC");
+  assert.equal(value("Messages"), "1d 0 messages\n7d 0 messages\n14d 0 messages");
+  assert.equal(value("Voice Activity"), "1d 0.00 hours\n7d 0.00 hours\n14d 0.00 hours");
+  assert.equal(value("Top Channels"), "No activity yet.");
+  assert.equal(value("Charts"), "Messages\n▁▁▁▁▁▁▁▁▁▁▁▁▁▁\nVoice\n▁▁▁▁▁▁▁▁▁▁▁▁▁▁");
 });
 
 // ---------------------------------------------------------------------------
@@ -4820,10 +5039,10 @@ test("/fg me shows the owned FG role when the member holds two", async () => {
   await handleFgCommand(withGuild(guild, interaction), config.store, activity);
   const fields = embedFieldsOf(replies[0]);
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
-  // The card is for the owned role ("Other FG"), not the first held.
-  assert.equal(value("FG role"), "Other FG");
-  assert.equal(value("Total"), "3 pts (3 messages, 0 min in VC)");
-  assert.equal(value("Today"), "3 messages, 0 min in VC");
+  // The board is for the owned role ("Other FG"), not the first held.
+  assert.equal(embedTitleOf(replies[0]), "Other FG");
+  assert.equal(value("Messages"), "1d 3 messages\n7d 3 messages\n14d 3 messages");
+  assert.equal(value("Rank in crew"), "#1 of 1");
 });
 
 test("/fg me shows the lowest held FG role when the member owns none", async () => {
@@ -4848,6 +5067,6 @@ test("/fg me shows the lowest held FG role when the member owns none", async () 
   const fields = embedFieldsOf(replies[0]);
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
   // FG_ROLE_ID ("555...") is lower than SECOND_FG_ROLE_ID ("777...").
-  assert.equal(value("FG role"), "My FG");
-  assert.equal(value("Total"), "2 pts (2 messages, 0 min in VC)");
+  assert.equal(embedTitleOf(replies[0]), "My FG");
+  assert.equal(value("Messages"), "1d 2 messages\n7d 2 messages\n14d 2 messages");
 });

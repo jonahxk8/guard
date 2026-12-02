@@ -6,6 +6,20 @@ export interface WildField {
   inline?: boolean;
 }
 
+/** Extra pieces only the activity boards use. */
+export interface WildEmbedOptions {
+  /** Author line (the member the board is for). */
+  authorName?: string;
+  /** Avatar shown top-right (the member's avatar). */
+  thumbnailUrl?: string;
+  /**
+   * Footer text. The one exception to "no footer": the activity
+   * boards carry "Server Lookback: Last 14 days" so the window is
+   * visible on the board itself.
+   */
+  footerText?: string;
+}
+
 /**
  * The one shared embed style for every Wild embed (help pages, /status,
  * /fg list, the guard log embed, the share offer, guard DMs).
@@ -13,7 +27,9 @@ export interface WildField {
  * - No color set at all: no setColor call, so Discord renders the embed
  *   with no accent bar and it blends into the chat background, looking
  *   invisible. Do not add a color back (not black, not dark grey).
- * - Plain title, no footer, no timestamp, no emojis.
+ * - Plain title, no footer, no timestamp, no emojis — except the
+ *   activity boards, whose footer is the lookback line (see
+ *   WildEmbedOptions).
  * - Description is one short intro line only, when present at all.
  * - One field per item: field name is the command syntax (in the form
  *   help was invoked with), field value is one short purpose line —
@@ -28,9 +44,13 @@ export function wildFieldEmbed(
   title: string,
   fields: WildField[],
   description?: string,
+  options?: WildEmbedOptions,
 ): EmbedBuilder {
   const embed = new EmbedBuilder().setTitle(title);
   if (description) embed.setDescription(description);
+  if (options?.authorName) embed.setAuthor({ name: options.authorName });
+  if (options?.thumbnailUrl) embed.setThumbnail(options.thumbnailUrl);
+  if (options?.footerText) embed.setFooter({ text: options.footerText });
   for (const field of fields) {
     embed.addFields({
       name: field.name,

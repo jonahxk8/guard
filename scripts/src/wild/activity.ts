@@ -35,17 +35,39 @@ import { describeDiscordError } from "./reply.js";
  * Storage is a SEPARATE file from the config (data/fg-activity.json,
  * WILD_ACTIVITY_PATH to override), with daily buckets per user per
  * role (date -> { messages, vcSeconds }) so any season window can be
- * computed later — no season is baked in. Atomic temp-file+rename
- * saves, mode 0600, like ConfigStore.
+ * computed later — no season is baked in. Each day bucket also keeps
+ * an optional per-channel map (channelId -> { messages, vcSeconds })
+ * so the boards can show top channels; files written before the map
+ * existed load fine (a missing map counts as empty). Atomic
+ * temp-file+rename saves, mode 0600, like ConfigStore.
+ *
+ * The boards (/fg top, /fg me) are a 14-day lookback, Statbot-style:
+ * server ranks, 1d/7d/14d counts, top channels, and text sparklines
+ * over the last 14 days. A user's channel totals and server ranks
+ * are per-person across all their FG roles (not role-scoped) — a
+ * person has one message count, one top channel — while their rank
+ * inside a crew and their displayed FG role stay tied to the crew
+ * their activity credits (their main FG role).
  *
  * Accuracy: active VC sessions are persisted (start time + a
  * heartbeat every 60 seconds that re-checks the member still
- * qualifies). On startup, each open session is credited only up to
- * its last saved heartbeat, then a fresh session starts if the
+ * qualifies). Voice time lands within about a minute: each heartbeat
+ * tick credits the minutes since the last credit point and advances
+ * the session's credited-up-to timestamp, so a member sitting in VC
+ * for hours already shows those hours on the boards — they never
+ * have to leave for it to appear. Disconnecting, moving, or losing
+ * qualification credits only the remainder since the last tick, never
+ * double-counted. On startup, each open session is credited only up
+ * to its last saved heartbeat, then a fresh session starts if the
  * member is still in VC and still qualifies — a restart mid-call
  * neither loses the session nor double-counts it. Messages are
- * deduped by message id (persisted, capped), so a message delivered
- * twice is never counted twice.
+ * credited the moment they are counted (in-memory, immediately;
+ * the disk save is debounced ~1s) and deduped by message id
+ * (persisted, capped), so a message delivered twice is never
+ * counted twice. The boards read the store fresh on every
+ * invocation — there is no cache in the read path — so running
+ * /fg top or /fg me again shows the fresh numbers (the board
+ * message itself never auto-refreshes).
  */
 
 export const MESSAGE_COOLDOWN_MS = 10_000;
@@ -55,9 +77,22 @@ export const HEARTBEAT_MS = 60_000;
 const SAVE_DEBOUNCE_MS = 1_000;
 const MAX_SEEN_MESSAGE_IDS = 5_000;
 
+export interface ChannelActivity {
+  messages: number;
+  vcSeconds: number;
+}
+
 export interface DayActivity {
   messages: number;
   vcSeconds: number;
+  /**
+   * Per-channel split of this day's activity, channelId ->
+   * { messages, vcSeconds }. Optional: files written before the map
+   * existed have no `channels` key and count as empty. The map lives
+   * inside the role's day bucket for storage, but every read sums
+   * across roles — a user's top channels are theirs, not a crew's.
+   */
+  channels?: Record<string, ChannelActivity>;
 }
 
 export interface OpenVcSession {
@@ -65,6 +100,14 @@ export interface OpenVcSession {
   channelId: string;
   startedAt: number;
   lastHeartbeatAt: number;
+  /**
+   * VC time already credited for this session, up to this timestamp.
+   * Every heartbeat tick credits [creditedUntilMs, now] and advances
+   * it; a close credits only the remainder after it — so time is
+   * never counted twice. Sessions saved before this field existed
+   * load with creditedUntilMs = startedAt (nothing credited yet).
+   */
+  creditedUntilMs: number;
 }
 
 interface GuildActivity {
@@ -137,6 +180,69 @@ export function formatVcDuration(totalSeconds: number): string {
   return rest === 0 ? `${hours}h` : `${hours}h ${rest}m`;
 }
 
+/**
+ * Statbot-style count: plain below 1000, then "1.51k" for 1510,
+ * "1.5k" for 1500, "3.34k" for 3340, "1M" past a million.
+ * Trailing zeroes are trimmed, so 1000 is "1k", not "1.00k".
+ */
+export function formatCount(value: number): string {
+  const trim = (n: number): string => n.toFixed(2).replace(/\.?0+$/, "");
+  if (value < 1000) return `${value}`;
+  if (value < 1_000_000) return `${trim(value / 1000)}k`;
+  return `${trim(value / 1_000_000)}M`;
+}
+
+/** Statbot-style voice time: "6.05 hours", always two decimals. */
+export function formatHours(vcSeconds: number): string {
+  return `${(vcSeconds / 3600).toFixed(2)} hours`;
+}
+
+const MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+/** "October 7, 2020" — UTC, so the date never shifts with the host. */
+export function formatStatbotDate(date: Date): string {
+  return `${MONTH_NAMES[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()}`;
+}
+
+/** Block characters for the text sparklines, lowest to highest. */
+export const SPARKLINE_BLOCKS = "▁▂▃▄▅▆▇█";
+
+/**
+ * One block character per value, oldest day left, newest right,
+ * scaled so the largest value is █. All-zero data is a flat ▁ line,
+ * never an error. This is the boards' stand-in for Statbot's drawn
+ * line chart — Discord embeds cannot draw a chart image.
+ */
+export function sparkline(values: number[]): string {
+  if (values.length === 0) return "";
+  const max = Math.max(...values);
+  if (max <= 0) return SPARKLINE_BLOCKS[0].repeat(values.length);
+  return values
+    .map(
+      (value) =>
+        SPARKLINE_BLOCKS[
+          Math.min(
+            SPARKLINE_BLOCKS.length - 1,
+            Math.round((value / max) * (SPARKLINE_BLOCKS.length - 1)),
+          )
+        ],
+    )
+    .join("");
+}
+
 function emptyGuildActivity(): GuildActivity {
   return { days: {}, seenMessageIds: [], sessions: {} };
 }
@@ -168,7 +274,44 @@ function parseDayActivity(value: unknown): DayActivity {
   ) {
     throw new Error("FG activity day entry is invalid.");
   }
-  return { messages: candidate.messages, vcSeconds: candidate.vcSeconds };
+  const day: DayActivity = {
+    messages: candidate.messages,
+    vcSeconds: candidate.vcSeconds,
+  };
+  // The per-channel map is optional: files written before it existed
+  // have no `channels` key and load as empty.
+  if (candidate.channels !== undefined) {
+    if (
+      typeof candidate.channels !== "object" ||
+      candidate.channels === null ||
+      Array.isArray(candidate.channels)
+    ) {
+      throw new Error("FG activity day entry is invalid.");
+    }
+    const channels: Record<string, ChannelActivity> = {};
+    for (const [channelId, entry] of Object.entries(
+      candidate.channels as Record<string, unknown>,
+    )) {
+      if (!isSnowflake(channelId)) {
+        throw new Error("FG activity day entry is invalid.");
+      }
+      if (
+        typeof entry !== "object" ||
+        entry === null ||
+        Array.isArray(entry) ||
+        !isNonNegativeInteger((entry as Record<string, unknown>).messages) ||
+        !isNonNegativeInteger((entry as Record<string, unknown>).vcSeconds)
+      ) {
+        throw new Error("FG activity day entry is invalid.");
+      }
+      channels[channelId] = {
+        messages: (entry as Record<string, number>).messages,
+        vcSeconds: (entry as Record<string, number>).vcSeconds,
+      };
+    }
+    day.channels = channels;
+  }
+  return day;
 }
 
 function parseSession(value: unknown): OpenVcSession {
@@ -184,7 +327,11 @@ function parseSession(value: unknown): OpenVcSession {
     candidate.startedAt <= 0 ||
     typeof candidate.lastHeartbeatAt !== "number" ||
     !Number.isFinite(candidate.lastHeartbeatAt) ||
-    candidate.lastHeartbeatAt <= 0
+    candidate.lastHeartbeatAt <= 0 ||
+    (candidate.creditedUntilMs !== undefined &&
+      (typeof candidate.creditedUntilMs !== "number" ||
+        !Number.isFinite(candidate.creditedUntilMs) ||
+        candidate.creditedUntilMs <= 0))
   ) {
     throw new Error("FG activity VC session is invalid.");
   }
@@ -193,6 +340,12 @@ function parseSession(value: unknown): OpenVcSession {
     channelId: candidate.channelId,
     startedAt: candidate.startedAt,
     lastHeartbeatAt: candidate.lastHeartbeatAt,
+    // Sessions saved before creditedUntilMs existed have credited
+    // nothing yet: credit from the session start.
+    creditedUntilMs:
+      typeof candidate.creditedUntilMs === "number"
+        ? candidate.creditedUntilMs
+        : candidate.startedAt,
   };
 }
 
@@ -372,7 +525,9 @@ export class ActivityStore {
   /**
    * Count one message. Returns false when the message id was already
    * counted (never double-count). The caller enforces every other
-   * rule; this is the final dedupe guard.
+   * rule; this is the final dedupe guard. `channelId` credits the
+   * message to the day's per-channel map too (omitted when unknown —
+   * a message with no channel still counts for the crew).
    */
   recordMessage(
     guildId: string,
@@ -380,6 +535,7 @@ export class ActivityStore {
     userId: string,
     nowMs: number,
     messageId: string,
+    channelId?: string | null,
   ): boolean {
     const guildActivity = this.guildActivity(guildId);
     if (guildActivity.seenMessageIds.includes(messageId)) return false;
@@ -390,7 +546,15 @@ export class ActivityStore {
         guildActivity.seenMessageIds.length - MAX_SEEN_MESSAGE_IDS,
       );
     }
-    this.dayBucket(guildId, roleId, userId, utcDateString(nowMs)).messages += 1;
+    const bucket = this.dayBucket(guildId, roleId, userId, utcDateString(nowMs));
+    bucket.messages += 1;
+    if (channelId) {
+      const entry = ((bucket.channels ??= {})[channelId] ??= {
+        messages: 0,
+        vcSeconds: 0,
+      });
+      entry.messages += 1;
+    }
     this.scheduleSave();
     return true;
   }
@@ -399,7 +563,8 @@ export class ActivityStore {
    * Credit VC seconds for [startMs, endMs), split across UTC day
    * boundaries so a session spanning midnight lands in both days.
    * Whole seconds only; a sub-second remainder is dropped, never
-   * rounded up.
+   * rounded up. `channelId` credits the seconds to that channel's
+   * per-channel map too — the channel the session was in.
    */
   creditVc(
     guildId: string,
@@ -407,6 +572,7 @@ export class ActivityStore {
     userId: string,
     startMs: number,
     endMs: number,
+    channelId?: string | null,
   ): void {
     if (endMs <= startMs) return;
     let cursor = startMs;
@@ -415,8 +581,20 @@ export class ActivityStore {
       const chunkEnd = Math.min(endMs, nextDay);
       const seconds = Math.floor((chunkEnd - cursor) / 1_000);
       if (seconds > 0) {
-        this.dayBucket(guildId, roleId, userId, utcDateString(cursor)).vcSeconds +=
-          seconds;
+        const bucket = this.dayBucket(
+          guildId,
+          roleId,
+          userId,
+          utcDateString(cursor),
+        );
+        bucket.vcSeconds += seconds;
+        if (channelId) {
+          const entry = ((bucket.channels ??= {})[channelId] ??= {
+            messages: 0,
+            vcSeconds: 0,
+          });
+          entry.vcSeconds += seconds;
+        }
       }
       cursor = chunkEnd;
     }
@@ -585,6 +763,248 @@ export class ActivityStore {
         a.roleId.localeCompare(b.roleId),
     );
     return totals.slice(0, limit);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Boards (/fg top, /fg me): per-person totals, ranks, top channels
+  // ---------------------------------------------------------------------------
+
+  /**
+   * One user's totals over the given dates, summed across ALL their
+   * FG roles — a person has one message count, not one per crew.
+   * (The crew-scoped version is getUserRangeStats, above.)
+   */
+  getUserRangeStatsAllRoles(
+    guildId: string,
+    userId: string,
+    dates: string[],
+  ): { messages: number; vcSeconds: number } {
+    let messages = 0;
+    let vcSeconds = 0;
+    const byRole = this.data.guilds[guildId]?.days ?? {};
+    for (const byUser of Object.values(byRole)) {
+      const sum = this.sumDays(byUser[userId], dates);
+      messages += sum.messages;
+      vcSeconds += sum.vcSeconds;
+    }
+    return { messages, vcSeconds };
+  }
+
+  /**
+   * One user's per-day totals over `dates` (same order, oldest
+   * first), summed across all their FG roles — the sparkline series
+   * for /fg me.
+   */
+  getUserDailySeries(
+    guildId: string,
+    userId: string,
+    dates: string[],
+  ): Array<{ messages: number; vcSeconds: number }> {
+    return dates.map((date) => {
+      let messages = 0;
+      let vcSeconds = 0;
+      const byRole = this.data.guilds[guildId]?.days ?? {};
+      for (const byUser of Object.values(byRole)) {
+        const day = byUser[userId]?.[date];
+        if (!day) continue;
+        messages += day.messages;
+        vcSeconds += day.vcSeconds;
+      }
+      return { messages, vcSeconds };
+    });
+  }
+
+  /** Merge one user's (or one role's) day buckets into a channel map. */
+  private sumChannelMap(
+    days: Record<string, DayActivity> | undefined,
+    dates: string[] | null,
+  ): Record<string, ChannelActivity> {
+    const out: Record<string, ChannelActivity> = {};
+    if (!days) return out;
+    const wanted = dates === null ? null : new Set(dates);
+    for (const [date, activity] of Object.entries(days)) {
+      if (wanted && !wanted.has(date)) continue;
+      for (const [channelId, entry] of Object.entries(activity.channels ?? {})) {
+        const total = (out[channelId] ??= { messages: 0, vcSeconds: 0 });
+        total.messages += entry.messages;
+        total.vcSeconds += entry.vcSeconds;
+      }
+    }
+    return out;
+  }
+
+  /** Pick the top entry of a channel map by one stat (ties: lowest channel id). */
+  private topChannelEntry(
+    map: Record<string, ChannelActivity>,
+    stat: "messages" | "vcSeconds",
+  ): { channelId: string; messages: number; vcSeconds: number } | null {
+    let best: { channelId: string; messages: number; vcSeconds: number } | null = null;
+    for (const [channelId, entry] of Object.entries(map)) {
+      if (entry[stat] <= 0) continue;
+      if (
+        !best ||
+        entry[stat] > best[stat] ||
+        (entry[stat] === best[stat] && channelId < best.channelId)
+      ) {
+        best = { channelId, messages: entry.messages, vcSeconds: entry.vcSeconds };
+      }
+    }
+    return best;
+  }
+
+  /**
+   * One user's top channels over the given dates, summed across all
+   * their FG roles: the text channel with the most messages, and the
+   * voice channel with the most VC time. Null when the user has no
+   * activity of that kind in the window.
+   */
+  getUserTopChannels(
+    guildId: string,
+    userId: string,
+    dates: string[],
+  ): {
+    text: { channelId: string; messages: number; vcSeconds: number } | null;
+    voice: { channelId: string; messages: number; vcSeconds: number } | null;
+  } {
+    const merged: Record<string, ChannelActivity> = {};
+    const byRole = this.data.guilds[guildId]?.days ?? {};
+    for (const byUser of Object.values(byRole)) {
+      for (const [channelId, entry] of Object.entries(
+        this.sumChannelMap(byUser[userId], dates),
+      )) {
+        const total = (merged[channelId] ??= { messages: 0, vcSeconds: 0 });
+        total.messages += entry.messages;
+        total.vcSeconds += entry.vcSeconds;
+      }
+    }
+    return {
+      text: this.topChannelEntry(merged, "messages"),
+      voice: this.topChannelEntry(merged, "vcSeconds"),
+    };
+  }
+
+  /**
+   * Server-wide top channels over the given dates, across all
+   * tracked users and all FG roles: top text channels by messages
+   * and top voice channels by VC time. Ties break on the lowest
+   * channel id (deterministic). Channels with zero of the ranked
+   * stat never appear.
+   */
+  getTopChannels(
+    guildId: string,
+    dates: string[],
+    limit: number,
+  ): {
+    text: Array<{ channelId: string; messages: number; vcSeconds: number }>;
+    voice: Array<{ channelId: string; messages: number; vcSeconds: number }>;
+  } {
+    const merged: Record<string, ChannelActivity> = {};
+    const byRole = this.data.guilds[guildId]?.days ?? {};
+    for (const byUser of Object.values(byRole)) {
+      for (const days of Object.values(byUser)) {
+        for (const [channelId, entry] of Object.entries(
+          this.sumChannelMap(days, dates),
+        )) {
+          const total = (merged[channelId] ??= { messages: 0, vcSeconds: 0 });
+          total.messages += entry.messages;
+          total.vcSeconds += entry.vcSeconds;
+        }
+      }
+    }
+    const sortBy = (stat: "messages" | "vcSeconds") =>
+      Object.entries(merged)
+        .filter(([, entry]) => entry[stat] > 0)
+        .map(([channelId, entry]) => ({
+          channelId,
+          messages: entry.messages,
+          vcSeconds: entry.vcSeconds,
+        }))
+        .sort(
+          (a, b) => b[stat] - a[stat] || (a.channelId < b.channelId ? -1 : 1),
+        )
+        .slice(0, limit);
+    return { text: sortBy("messages"), voice: sortBy("vcSeconds") };
+  }
+
+  /**
+   * Top crews by one stat over the given dates — the /fg top
+   * overview lists. "messages" ranks by 14d messages (ties: more VC
+   * time, then role id); "vcSeconds" ranks by 14d voice time (ties:
+   * more messages, then role id). Crews with zero of the ranked stat
+   * never appear.
+   */
+  getTopCrewsByStat(
+    guildId: string,
+    roleIds: string[],
+    limit: number,
+    dates: string[],
+    stat: "messages" | "vcSeconds",
+  ): CrewTotals[] {
+    const totals: CrewTotals[] = [];
+    for (const roleId of roleIds) {
+      const byUser = this.data.guilds[guildId]?.days[roleId] ?? {};
+      let messages = 0;
+      let vcSeconds = 0;
+      for (const days of Object.values(byUser)) {
+        const sum = this.sumDays(days, dates);
+        messages += sum.messages;
+        vcSeconds += sum.vcSeconds;
+      }
+      const points = pointsFor(messages, vcSeconds);
+      if (stat === "messages" ? messages <= 0 : vcSeconds <= 0) continue;
+      totals.push({ roleId, messages, vcSeconds, points });
+    }
+    totals.sort((a, b) =>
+      stat === "messages"
+        ? b.messages - a.messages ||
+          b.vcSeconds - a.vcSeconds ||
+          a.roleId.localeCompare(b.roleId)
+        : b.vcSeconds - a.vcSeconds ||
+          b.messages - a.messages ||
+          a.roleId.localeCompare(b.roleId),
+    );
+    return totals.slice(0, limit);
+  }
+
+  /**
+   * One user's server rank by 14d messages and by 14d voice, among
+   * all tracked FG holders — Statbot's Server Ranks. Competition
+   * ranking, same as the crew rank: equal scores share a rank (1 +
+   * the count of users strictly ahead). Each pool only counts users
+   * with activity of that kind in the window: a voice-only user is
+   * ranked for voice but not for messages, and a user with no
+   * activity at all gets null for both.
+   */
+  getServerRanks(
+    guildId: string,
+    userId: string,
+    dates: string[],
+  ): {
+    message: { rank: number; of: number } | null;
+    voice: { rank: number; of: number } | null;
+  } {
+    const totals = new Map<string, { messages: number; vcSeconds: number }>();
+    const byRole = this.data.guilds[guildId]?.days ?? {};
+    for (const byUser of Object.values(byRole)) {
+      for (const [id, days] of Object.entries(byUser)) {
+        const sum = this.sumDays(days, dates);
+        const entry = totals.get(id) ?? { messages: 0, vcSeconds: 0 };
+        entry.messages += sum.messages;
+        entry.vcSeconds += sum.vcSeconds;
+        totals.set(id, entry);
+      }
+    }
+    const rankBy = (
+      stat: "messages" | "vcSeconds",
+    ): { rank: number; of: number } | null => {
+      const mine = totals.get(userId);
+      if (!mine || mine[stat] <= 0) return null;
+      const pool = [...totals.values()].filter((entry) => entry[stat] > 0);
+      const rank =
+        1 + pool.filter((entry) => entry[stat] > mine[stat]).length;
+      return { rank, of: pool.length };
+    };
+    return { message: rankBy("messages"), voice: rankBy("vcSeconds") };
   }
 
   /** Queue a save ~1s out, coalescing bursts (chatty servers). */
@@ -844,6 +1264,7 @@ export class ActivityTracker {
         message.author.id,
         now,
         message.id,
+        message.channelId ?? null,
       );
       if (!counted) return false;
       this.lastCountedAt.set(cooldownKey, now);
@@ -920,6 +1341,7 @@ export class ActivityTracker {
           channelId: newState.channelId,
           startedAt: now,
           lastHeartbeatAt: now,
+          creditedUntilMs: now,
         });
       }
       // Re-evaluate the other humans in both touched channels.
@@ -1014,6 +1436,7 @@ export class ActivityTracker {
             channelId: voiceState.channelId,
             startedAt: now,
             lastHeartbeatAt: now,
+            creditedUntilMs: now,
           });
         }
       } catch (error) {
@@ -1029,7 +1452,9 @@ export class ActivityTracker {
    * Close an open session, crediting its time. Event-driven closes
    * credit to `now` (exact); heartbeat/reconcile closes credit only
    * to the last heartbeat (conservative — time after that is
-   * unproven, never invented).
+   * unproven, never invented). Either way only the remainder since
+   * the session's last credit point is added — the heartbeat ticks
+   * already credited everything before it.
    */
   private closeSession(
     guildId: string,
@@ -1040,7 +1465,17 @@ export class ActivityTracker {
     const session = this.store.getSession(guildId, userId);
     if (!session) return;
     const endMs = exact ? closeMs : Math.min(closeMs, session.lastHeartbeatAt);
-    this.store.creditVc(guildId, session.roleId, userId, session.startedAt, endMs);
+    // The channel the session was in gets the seconds in its
+    // per-channel map — a move opens a fresh session for the new
+    // channel, so each channel is credited only its own time.
+    this.store.creditVc(
+      guildId,
+      session.roleId,
+      userId,
+      session.creditedUntilMs ?? session.startedAt,
+      endMs,
+      session.channelId,
+    );
     this.store.clearSession(guildId, userId);
   }
 
@@ -1085,6 +1520,7 @@ export class ActivityTracker {
               channelId: voiceState.channelId,
               startedAt: now,
               lastHeartbeatAt: now,
+              creditedUntilMs: now,
             });
           } catch (error) {
             console.error(
@@ -1108,8 +1544,11 @@ export class ActivityTracker {
    * state: a member who left, muted, deafened, went AFK, ended up
    * alone, or lost their FG role since the last event has their
    * session closed, credited only to the last heartbeat. A session
-   * that still qualifies gets its heartbeat bumped. Unverifiable
-   * sessions are left open — the next tick resolves them.
+   * that still qualifies gets its time credited incrementally — the
+   * minutes since the last credit point land in the buckets now, so
+   * the boards show them within about a minute — and its heartbeat
+   * bumped. Unverifiable sessions are left open — the next tick
+   * resolves them.
    */
   startHeartbeat(client: Client): void {
     if (this.heartbeatTimer) return;
@@ -1159,9 +1598,11 @@ export class ActivityTracker {
             this.closeSession(guild.id, userId, now, false);
             continue;
           }
-          // Still qualifying: bump the heartbeat. A channel move
-          // without an event closes the old session at the last
-          // heartbeat and opens a fresh one now.
+          // Still qualifying: credit the time since the last credit
+          // point now (the tick just proved the member is live in
+          // VC), then bump the heartbeat. A channel move without an
+          // event closes the old session at the last heartbeat and
+          // opens a fresh one now.
           if (
             voiceState.channelId !== session.channelId ||
             roleId !== session.roleId
@@ -1173,12 +1614,22 @@ export class ActivityTracker {
                 channelId: voiceState.channelId,
                 startedAt: now,
                 lastHeartbeatAt: now,
+                creditedUntilMs: now,
               });
             }
           } else {
+            this.store.creditVc(
+              guild.id,
+              session.roleId,
+              userId,
+              session.creditedUntilMs ?? session.startedAt,
+              now,
+              session.channelId,
+            );
             this.store.setSession(guild.id, userId, {
               ...session,
               lastHeartbeatAt: now,
+              creditedUntilMs: now,
             });
           }
         } catch (error) {

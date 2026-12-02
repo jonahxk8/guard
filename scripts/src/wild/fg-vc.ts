@@ -33,6 +33,14 @@ import { describeDiscordError } from "./reply.js";
  *   them); anything else named after an FG role goes.
  * - A VC is matched to its role by stored channel id, not by name,
  *   so renaming a role renames its VC on the next rotation.
+ * - Visibility: everyone can SEE a rotation VC and who's in it,
+ *   but only holders (and staff admins) can join — @everyone gets
+ *   View Channel allowed and Connect explicitly denied (the deny
+ *   must be explicit: a neutral Connect would still let @everyone
+ *   join through the server-wide base permission). On rotation the
+ *   bot also fixes the overwrites on channels it already manages,
+ *   so a VC made under the old hidden rule becomes visible on the
+ *   next rotation instead of staying hidden.
  * - Only channels in fgVcChannels are ever deleted by the rotation.
  *   The bot never deletes a channel it did not create for this
  *   feature, except the setup cleanup above.
@@ -59,6 +67,8 @@ export interface FgVcRotationResult {
   created: FgVcChange[];
   deleted: FgVcChange[];
   renamed: FgVcChange[];
+  /** Managed VCs whose overwrites were fixed to the current rule. */
+  updated: FgVcChange[];
   /** Roles the rotation could not handle (create/rename/delete failed). */
   skipped: Array<{ roleId: string; roleName: string; reason: string }>;
 }
@@ -115,23 +125,31 @@ async function botCanManageChannels(guild: Guild): Promise<boolean> {
   }
 }
 
+/** The overwrites every FG voice channel must have, per target id. */
+interface FgVcOverwriteSpec {
+  id: string;
+  allow: bigint[];
+  deny: bigint[];
+}
+
 /**
- * Permission overwrites for a new FG voice channel: @everyone cannot
- * even see it; the FG role can view, connect, and speak; each staff
- * admin role that actually exists in this server can view and
- * connect. (An overwrite for a role that does not exist would make
- * Discord reject the whole create, so admin roles are filtered to
- * ones in the role cache.)
+ * Permission overwrites for an FG voice channel: @everyone can see
+ * the channel and who's in it but cannot join — View Channel
+ * allowed, Connect EXPLICITLY denied (a neutral Connect would still
+ * let @everyone join through the server-wide base permission). The
+ * FG role can view, connect, and speak; each staff admin role that
+ * actually exists in this server can view and connect. (An overwrite
+ * for a role that does not exist would make Discord reject the whole
+ * create, so admin roles are filtered to ones in the role cache.)
+ * Used both when creating a channel and when fixing an existing
+ * managed channel's overwrites on rotation.
  */
-function fgVcOverwrites(guild: Guild, roleId: string) {
-  const overwrites: Array<{
-    id: string;
-    allow?: bigint[];
-    deny?: bigint[];
-  }> = [
+function desiredFgVcOverwrites(guild: Guild, roleId: string): FgVcOverwriteSpec[] {
+  const overwrites: FgVcOverwriteSpec[] = [
     {
       id: guild.roles.everyone.id,
-      deny: [PermissionFlagsBits.ViewChannel],
+      allow: [PermissionFlagsBits.ViewChannel],
+      deny: [PermissionFlagsBits.Connect],
     },
     {
       id: roleId,
@@ -140,6 +158,7 @@ function fgVcOverwrites(guild: Guild, roleId: string) {
         PermissionFlagsBits.Connect,
         PermissionFlagsBits.Speak,
       ],
+      deny: [],
     },
   ];
   for (const adminRoleId of ADMIN_ROLE_IDS) {
@@ -147,9 +166,76 @@ function fgVcOverwrites(guild: Guild, roleId: string) {
     overwrites.push({
       id: adminRoleId,
       allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+      deny: [],
     });
   }
   return overwrites;
+}
+
+/** The bits this rule cares about on any overwrite. */
+const FG_VC_RULE_BITS = [
+  PermissionFlagsBits.ViewChannel,
+  PermissionFlagsBits.Connect,
+  PermissionFlagsBits.Speak,
+];
+
+/**
+ * Fix a managed channel's overwrites to the current rule, editing
+ * only the overwrites the rotation owns (@everyone, the FG role,
+ * staff admin roles) — any other overwrite on the channel is left
+ * alone. Returns true when anything changed. A channel whose
+ * overwrites already match is untouched. Never throws: a channel
+ * without a permission-overwrites API is left as-is and reported as
+ * unchanged, and an edit Discord rejects is rethrown for the caller
+ * to record as skipped — the rotation never fails on one channel.
+ */
+async function ensureFgVcOverwrites(
+  channel: unknown,
+  guild: Guild,
+  roleId: string,
+): Promise<boolean> {
+  const overwrites = (
+    channel as {
+      permissionOverwrites?: {
+        cache?: { get?: (id: string) => unknown };
+        edit?: (
+          id: string,
+          options: { allow?: bigint[]; deny?: bigint[] },
+        ) => Promise<unknown>;
+      };
+    } | null
+  )?.permissionOverwrites;
+  if (!overwrites || typeof overwrites.edit !== "function") return false;
+  const desired = desiredFgVcOverwrites(guild, roleId);
+  let changed = false;
+  for (const spec of desired) {
+    const current = overwrites.cache?.get?.(spec.id) as
+      | {
+          allow?: { has?: (bit: bigint) => boolean };
+          deny?: { has?: (bit: bigint) => boolean };
+        }
+      | null
+      | undefined;
+    // Compare only the bits this rule cares about: the overwrite
+    // matches when each rule bit is allowed/denied exactly as the
+    // rule says. Anything else on the overwrite is out of scope.
+    const matches = (side: "allow" | "deny", wanted: bigint[]): boolean => {
+      const field = current?.[side];
+      for (const bit of FG_VC_RULE_BITS) {
+        const want = wanted.includes(bit);
+        const has =
+          field && typeof field.has === "function" ? field.has(bit) : false;
+        if (want !== has) return false;
+      }
+      return true;
+    };
+    if (matches("allow", spec.allow) && matches("deny", spec.deny)) {
+      continue;
+    }
+    await overwrites.edit(spec.id, { allow: spec.allow, deny: spec.deny });
+    changed = true;
+  }
+  return changed;
 }
 
 async function logVcChange(
@@ -182,6 +268,7 @@ export async function rotateFgVcs(
     created: [],
     deleted: [],
     renamed: [],
+    updated: [],
     skipped: [],
   };
   if (!settings.fgVcEnabled) {
@@ -203,6 +290,7 @@ export async function rotateFgVcs(
     created: [],
     deleted: [],
     renamed: [],
+    updated: [],
     skipped: [],
   };
   // Drop mappings whose channel is gone (deleted by hand): treated
@@ -269,6 +357,20 @@ export async function rotateFgVcs(
           result.skipped.push({ roleId: role.id, roleName: role.name, reason: "could not rename its voice channel" });
         }
       }
+      // Ensure the overwrites match the current rule, so a channel
+      // created under the old hidden rule becomes visible on the
+      // next rotation instead of staying hidden. A channel that
+      // already matches is untouched.
+      try {
+        const fixed = await ensureFgVcOverwrites(existing, guild, role.id);
+        if (fixed) {
+          result.updated.push({ roleId: role.id, roleName: role.name, channelId: existing.id });
+          await logVcChange(guild, settings, "FG voice channel visibility fixed", role.name);
+        }
+      } catch (error) {
+        logVcWarning(`could not fix FG voice channel overwrites for ${role.name}:`, error);
+        result.skipped.push({ roleId: role.id, roleName: role.name, reason: "could not fix its voice channel overwrites" });
+      }
       continue;
     }
     try {
@@ -276,7 +378,7 @@ export async function rotateFgVcs(
         name: role.name,
         type: ChannelType.GuildVoice,
         parent: categoryId,
-        permissionOverwrites: fgVcOverwrites(guild, role.id),
+        permissionOverwrites: desiredFgVcOverwrites(guild, role.id),
       });
       channels[role.id] = created.id;
       result.created.push({ roleId: role.id, roleName: role.name, channelId: created.id });

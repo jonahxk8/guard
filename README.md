@@ -181,14 +181,20 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
 - `/fg auth list [@role]` / `,fg auth list [@role]` — list who can share
   an FG role, owner first (same gate as auth add). The role is optional:
   leave it out and the bot uses your FG role.
-- `/fg top` / `,fg top` — top 10 FG roles by activity, with messages
-  and voice time shown separately per crew plus the total score.
+- `/fg top` / `,fg top` — the activity board (Statbot's `s?t` style):
+  the top 3 message crews, top 3 voice crews, top 3 message channels,
+  and top 3 voice channels over the last 14 days, then the top 10 crews
+  by all-time total score, messages and voice shown separately per crew.
   Open to everyone.
-- `/fg me [@user]` / `,fg me [@user]` — your activity card, or
-  someone else's: their FG role, their rank inside their crew, and
-  their messages + voice time for today, the last 7 days, and the
-  last 30 days. Open to everyone. Someone with no FG role gets a
-  plain error.
+- `/fg me [@user]` / `,fg me [@user]` — your activity board, or
+  someone else's (Statbot's `s?me` / `s?u` style): your FG role, your
+  server ranks (Message #N, Voice #N), your rank inside your crew,
+  messages and voice time for the last 1, 7, and 14 days, your top
+  text and voice channels, and two text sparklines over the last 14
+  days. Open to everyone. Someone with no FG role gets a plain error.
+  The board is a 14-day lookback; it has no Applications & Emoji
+  section (Wild does not track app or emoji usage), and the chart is
+  text sparklines — Discord embeds cannot draw a chart image.
 - `/fg main <name>` / `,main <name>` — switch your main FG role,
   the crew your stats count toward (anyone holding an FG role).
   The name must match an FG role exactly. A Yes/No confirmation
@@ -475,9 +481,18 @@ disconnecting closes the session.
 
 Accuracy: open voice sessions are saved to disk (start time + a
 heartbeat every 60 seconds), so a restart mid-call neither loses the
-session nor double-counts it. On startup the bot credits each open
-session only up to its last saved heartbeat, then starts a fresh
-session if the member is still in voice.
+session nor double-counts it. Voice time lands within about a
+minute: each heartbeat tick credits the minutes since the last credit
+point, so someone sitting in VC for hours already shows those hours
+on the boards — they never have to leave for it to appear.
+Disconnecting, moving, or losing qualification credits only the
+remainder since the last tick, never double-counted. On startup the
+bot credits each open session only up to its last saved heartbeat,
+then starts a fresh session if the member is still in voice.
+Messages are credited the moment they are counted. The boards read
+the store fresh on every invocation — there is no cache — so running
+`/fg top` or `/fg me` again shows the fresh numbers; the board
+message itself never auto-refreshes.
 
 Points stay with the crew: when a holder drops or loses an FG role,
 their points stay with that crew; they stop accruing for it from
@@ -486,9 +501,11 @@ that moment. A member who joins a crew starts at 0 for that crew.
 Data lives in `data/fg-activity.json` by default, or wherever
 `WILD_ACTIVITY_PATH` points — a separate file from the settings,
 never inside it. Daily buckets per user per role (date → messages,
-voice seconds), so any time window can be computed later. No season
-is baked in. Tracking starts automatically with no setup, and data
-counts only from when tracking starts.
+voice seconds, plus a per-channel map of messages and voice seconds
+per channel, so the boards can show top channels), so any time
+window can be computed later. No season is baked in. Tracking starts
+automatically with no setup, and data counts only from when tracking
+starts.
 
 Chat tracking needs the Message Content intent (declared in the bot
 and enabled in the Developer Portal, Bot > Privileged Gateway
@@ -512,9 +529,16 @@ occupancy plays no role anywhere.
   itself manages are left alone. The first rotation runs immediately.
 - Each week (or `/fg vc rotate`), the top 7 FG roles by last-7-days
   score get a voice channel named exactly after the role, under the
-  stored category. @everyone is denied View Channel; the FG role is
-  allowed View Channel + Connect + Speak; each staff admin role is
-  allowed View Channel + Connect. No user limit, default bitrate.
+  stored category. Everyone can see the channel and who's in it, but
+  only holders (and staff admins) can join: @everyone is allowed View
+  Channel and explicitly denied Connect (the deny is explicit — a
+  neutral Connect would still let @everyone join through the
+  server-wide base permission); the FG role is allowed View Channel +
+  Connect + Speak; each staff admin role is allowed View Channel +
+  Connect. No user limit, default bitrate. On rotation the bot also
+  fixes the overwrites on channels it already manages, so a VC made
+  under the old hidden rule becomes visible on the next rotation
+  instead of staying hidden (the reply says "Visibility fixed").
 - A role outside the top 7 loses its voice channel on rotation,
   occupied or not. A top-7 voice channel is never deleted for being
   empty — it stays until the role drops out of the top 7.

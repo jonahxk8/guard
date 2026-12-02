@@ -65,6 +65,12 @@ function createStore(initialSettings: GuildSettings = makeSettings()) {
   return { store, getSettings: () => settings };
 }
 
+interface MockOverwrite {
+  id: string;
+  allow: Set<bigint>;
+  deny: Set<bigint>;
+}
+
 interface MockChannel {
   id: string;
   name: string;
@@ -76,6 +82,15 @@ interface MockChannel {
   send?: (options: Record<string, unknown>) => Promise<unknown>;
   delete: () => Promise<void>;
   setName: (name: string) => Promise<MockChannel>;
+  permissionOverwrites: {
+    cache: Map<string, MockOverwrite>;
+    /** Every edit call, in order (for "untouched when already correct" tests). */
+    edits: Array<{ id: string; allow?: bigint[]; deny?: bigint[] }>;
+    edit: (
+      id: string,
+      options: { allow?: bigint[]; deny?: bigint[] },
+    ) => Promise<void>;
+  };
 }
 
 function roleId(index: number): string {
@@ -107,7 +122,18 @@ function createMockGuild(options: {
     parentId?: string | null;
     memberCount?: number;
     isLogChannel?: boolean;
+    /** Seed the permission-overwrite cache (old-rule channels use this). */
+    overwrites?: Array<{ id: string; allow?: bigint[]; deny?: bigint[] }>;
   }): MockChannel => {
+    const overwritesCache = new Map<string, MockOverwrite>();
+    for (const entry of init.overwrites ?? []) {
+      overwritesCache.set(entry.id, {
+        id: entry.id,
+        allow: new Set(entry.allow ?? []),
+        deny: new Set(entry.deny ?? []),
+      });
+    }
+    const edits: Array<{ id: string; allow?: bigint[]; deny?: bigint[] }> = [];
     const channel: MockChannel = {
       id: init.id ?? `8000000000000000${String(channelCounter++).padStart(2, "0")}`,
       name: init.name,
@@ -122,6 +148,21 @@ function createMockGuild(options: {
       setName: async (name: string) => {
         channel.name = name;
         return channel;
+      },
+      permissionOverwrites: {
+        cache: overwritesCache,
+        edits,
+        edit: async (
+          id: string,
+          options: { allow?: bigint[]; deny?: bigint[] },
+        ) => {
+          edits.push({ id, ...options });
+          overwritesCache.set(id, {
+            id,
+            allow: new Set(options.allow ?? []),
+            deny: new Set(options.deny ?? []),
+          });
+        },
       },
     };
     if (init.isLogChannel) {
@@ -154,6 +195,11 @@ function createMockGuild(options: {
           name: createOptions.name as string,
           type: createOptions.type as number,
           parentId: (createOptions.parent as string | undefined) ?? null,
+          overwrites: createOptions.permissionOverwrites as Array<{
+            id: string;
+            allow?: bigint[];
+            deny?: bigint[];
+          }>,
         });
       },
       fetch: async (id: string) => channels.get(id) ?? null,
@@ -284,7 +330,13 @@ test("a VC created for a top-7 role has the right overwrites", async () => {
     deny?: bigint[];
   }>;
   const everyone = overwrites.find((entry) => entry.id === GUILD_ID);
-  assert.ok(everyone?.deny?.includes(PermissionFlagsBits.ViewChannel));
+  // Everyone can see the channel and who's in it, but cannot join:
+  // View Channel allowed, Connect explicitly denied (a neutral
+  // Connect would still let @everyone join through the server-wide
+  // base permission). View is never denied.
+  assert.ok(everyone?.allow?.includes(PermissionFlagsBits.ViewChannel));
+  assert.ok(everyone?.deny?.includes(PermissionFlagsBits.Connect));
+  assert.ok(!everyone?.deny?.includes(PermissionFlagsBits.ViewChannel));
   const fgRole = overwrites.find((entry) => entry.id === roleId(0));
   assert.ok(fgRole?.allow?.includes(PermissionFlagsBits.ViewChannel));
   assert.ok(fgRole?.allow?.includes(PermissionFlagsBits.Connect));
@@ -293,6 +345,173 @@ test("a VC created for a top-7 role has the right overwrites", async () => {
   assert.ok(admin?.allow?.includes(PermissionFlagsBits.ViewChannel));
   assert.ok(admin?.allow?.includes(PermissionFlagsBits.Connect));
   assert.ok(!admin?.allow?.includes(PermissionFlagsBits.Speak));
+});
+
+/**
+ * Discord's overwrite resolution, simplified to the three bits
+ * this feature cares about: a role allow beats an @everyone deny,
+ * and an @everyone deny blocks anyone without a role allow.
+ * Used to assert joinability from the overwrite objects alone.
+ */
+function canConnect(
+  channel: MockChannel,
+  memberRoleIds: string[],
+): boolean {
+  const everyone = channel.permissionOverwrites.cache.get(GUILD_ID);
+  const roleAllows = memberRoleIds.some((roleIdValue) =>
+    channel.permissionOverwrites.cache
+      .get(roleIdValue)
+      ?.allow.has(PermissionFlagsBits.Connect),
+  );
+  const everyoneDenies = everyone?.deny.has(PermissionFlagsBits.Connect) ?? false;
+  return roleAllows || !everyoneDenies;
+}
+
+test("a rotation VC is visible to everyone but joinable only by holders", async () => {
+  const { fgRoles, fgRoleOwners, fgRoleNames } = fgRolesFor(1);
+  const { guild, channels } = createMockGuild({ fgRoleNames });
+  const config = createStore(
+    makeSettings({ fgRoles, fgRoleOwners, fgVcEnabled: true }),
+  );
+  const activity = new ActivityStore(null);
+  seedMessages(activity, roleId(0), 3);
+  const result = await rotateFgVcs(
+    guild as unknown as Parameters<typeof rotateFgVcs>[0],
+    config.store,
+    activity,
+    NOON_TODAY,
+  );
+  assert.equal(result.created.length, 1);
+  const channel = channels.get(result.created[0].channelId!);
+  assert.ok(channel);
+  // @everyone can see the channel (View allowed) but not join it.
+  assert.equal(
+    channel.permissionOverwrites.cache
+      .get(GUILD_ID)
+      ?.allow.has(PermissionFlagsBits.ViewChannel),
+    true,
+  );
+  assert.equal(canConnect(channel, []), false);
+  // A holder can connect; a staff admin can too.
+  assert.equal(canConnect(channel, [roleId(0)]), true);
+  assert.equal(canConnect(channel, [ADMIN_ROLE_IDS[0]]), true);
+});
+
+test("rotate fixes the overwrites on a managed channel made under the old hidden rule", async () => {
+  const { fgRoles, fgRoleOwners, fgRoleNames } = fgRolesFor(1);
+  const { guild, makeChannel } = createMockGuild({ fgRoleNames });
+  // Old rule: @everyone denied View Channel entirely; the FG role
+  // and staff admin overwrites are already as the new rule wants.
+  const oldChannel = makeChannel({
+    name: "Crew 0",
+    type: ChannelType.GuildVoice,
+    overwrites: [
+      { id: GUILD_ID, allow: [], deny: [PermissionFlagsBits.ViewChannel] },
+      {
+        id: roleId(0),
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.Connect,
+          PermissionFlagsBits.Speak,
+        ],
+        deny: [],
+      },
+      {
+        id: ADMIN_ROLE_IDS[0],
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+        deny: [],
+      },
+    ],
+  });
+  const config = createStore(
+    makeSettings({
+      fgRoles,
+      fgRoleOwners,
+      fgVcEnabled: true,
+      fgVcChannels: { [roleId(0)]: oldChannel.id },
+    }),
+  );
+  const activity = new ActivityStore(null);
+  seedMessages(activity, roleId(0), 3);
+  const result = await rotateFgVcs(
+    guild as unknown as Parameters<typeof rotateFgVcs>[0],
+    config.store,
+    activity,
+    NOON_TODAY,
+  );
+
+  assert.deepEqual(
+    result.updated.map((entry) => entry.roleName),
+    ["Crew 0"],
+  );
+  assert.equal(result.created.length, 0);
+  // Only the @everyone overwrite needed an edit; the FG role and
+  // staff admin overwrites already matched and were untouched.
+  assert.equal(oldChannel.permissionOverwrites.edits.length, 1);
+  assert.equal(oldChannel.permissionOverwrites.edits[0].id, GUILD_ID);
+  const everyone = oldChannel.permissionOverwrites.cache.get(GUILD_ID);
+  assert.equal(everyone?.allow.has(PermissionFlagsBits.ViewChannel), true);
+  assert.equal(everyone?.deny.has(PermissionFlagsBits.Connect), true);
+  assert.equal(everyone?.deny.has(PermissionFlagsBits.ViewChannel), false);
+  // The FG role and staff admin overwrites are unchanged.
+  const fgRole = oldChannel.permissionOverwrites.cache.get(roleId(0));
+  assert.equal(fgRole?.allow.has(PermissionFlagsBits.ViewChannel), true);
+  assert.equal(fgRole?.allow.has(PermissionFlagsBits.Connect), true);
+  assert.equal(fgRole?.allow.has(PermissionFlagsBits.Speak), true);
+  const admin = oldChannel.permissionOverwrites.cache.get(ADMIN_ROLE_IDS[0]);
+  assert.equal(admin?.allow.has(PermissionFlagsBits.ViewChannel), true);
+  assert.equal(admin?.allow.has(PermissionFlagsBits.Connect), true);
+  // And a non-holder still cannot connect after the fix.
+  assert.equal(canConnect(oldChannel, []), false);
+  assert.equal(canConnect(oldChannel, [roleId(0)]), true);
+});
+
+test("rotate leaves a managed channel untouched when its overwrites already match", async () => {
+  const { fgRoles, fgRoleOwners, fgRoleNames } = fgRolesFor(1);
+  const { guild, makeChannel } = createMockGuild({ fgRoleNames });
+  const channel = makeChannel({
+    name: "Crew 0",
+    type: ChannelType.GuildVoice,
+    overwrites: [
+      {
+        id: GUILD_ID,
+        allow: [PermissionFlagsBits.ViewChannel],
+        deny: [PermissionFlagsBits.Connect],
+      },
+      {
+        id: roleId(0),
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.Connect,
+          PermissionFlagsBits.Speak,
+        ],
+        deny: [],
+      },
+      {
+        id: ADMIN_ROLE_IDS[0],
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+        deny: [],
+      },
+    ],
+  });
+  const config = createStore(
+    makeSettings({
+      fgRoles,
+      fgRoleOwners,
+      fgVcEnabled: true,
+      fgVcChannels: { [roleId(0)]: channel.id },
+    }),
+  );
+  const activity = new ActivityStore(null);
+  seedMessages(activity, roleId(0), 3);
+  const result = await rotateFgVcs(
+    guild as unknown as Parameters<typeof rotateFgVcs>[0],
+    config.store,
+    activity,
+    NOON_TODAY,
+  );
+  assert.equal(result.updated.length, 0);
+  assert.equal(channel.permissionOverwrites.edits.length, 0);
 });
 
 test("activity older than 7 days does not earn a VC", async () => {
@@ -892,6 +1111,38 @@ test("/fg vc rotate replies with a summary of the changes", async () => {
   assert.match(text, /FG voice channels rotated/);
   assert.match(text, /Created: Crew 0/);
   assert.match(text, /Removed: Crew 1/);
+});
+
+test("/fg vc rotate reply mentions a managed channel whose visibility was fixed", async () => {
+  const { fgRoles, fgRoleOwners, fgRoleNames } = fgRolesFor(1);
+  const { guild, makeChannel } = createMockGuild({ fgRoleNames });
+  const hidden = makeChannel({
+    name: "Crew 0",
+    type: ChannelType.GuildVoice,
+    overwrites: [
+      { id: GUILD_ID, allow: [], deny: [PermissionFlagsBits.ViewChannel] },
+    ],
+  });
+  const config = createStore(
+    makeSettings({
+      fgRoles,
+      fgRoleOwners,
+      fgVcEnabled: true,
+      fgVcChannels: { [roleId(0)]: hidden.id },
+    }),
+  );
+  const activity = new ActivityStore(null);
+  seedMessages(activity, roleId(0), 4);
+  const { interaction, edits } = createVcInteraction(guild, {
+    action: "rotate",
+  });
+
+  await handleFgCommand(interaction as never, config.store, activity);
+
+  assert.equal(edits.length, 1);
+  const text = replyTextOf(edits[0]);
+  assert.match(text, /FG voice channels rotated/);
+  assert.match(text, /Visibility fixed: Crew 0/);
 });
 
 test("/fg vc rotate without setup replies with the setup error", async () => {

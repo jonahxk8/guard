@@ -21,15 +21,24 @@ import { ConfigStore, GuildSettings } from "./config-store.js";
 import {
   ActivityStore,
   creditedFgRoleId,
+  formatCount,
+  formatHours,
+  formatStatbotDate,
   formatVcDuration,
   rangeDates,
   resolveMainFgRole,
+  sparkline,
 } from "./activity.js";
 import {
   DEFAULT_AVATAR_COLOR,
   getMemberAvatarDominantColor,
 } from "./avatar-color.js";
-import { wildEmbed, wildFieldEmbed, wildMessageEmbed } from "./embeds.js";
+import {
+  wildEmbed,
+  wildFieldEmbed,
+  wildMessageEmbed,
+  type WildField,
+} from "./embeds.js";
 import {
   canAuthFgRole,
   fetchMemberFresh,
@@ -430,7 +439,7 @@ export const fgCommand = new SlashCommandBuilder()
       ),
   )
   .addSubcommand((command) =>
-    command.setName("top").setDescription("Top 10 FG roles by activity"),
+    command.setName("top").setDescription("Top FG crews and channels by activity"),
   )
   .addSubcommand((command) =>
     command
@@ -2735,11 +2744,13 @@ async function handleShareCommand(
 }
 
 /**
- * /fg top — all FG roles ranked by all-time activity (Statbot's `s?t`
- * parallel, one list, no drill-downs). Each crew shows its total
- * score plus messages and voice separately, so a crew's shape is
- * visible at a glance. Plain role names, never mentions — the board
- * never pings anyone. Open to everyone: it is a read-only board.
+ * /fg top — Statbot's `s?t` parallel: a 14-day lookback overview
+ * (top message crews, top voice crews, top message channels, top
+ * voice channels) plus the drill-down — all FG roles ranked by
+ * all-time total score, messages and voice shown separately. Plain
+ * names, never mentions — the board never pings anyone. Open to
+ * everyone: it is a read-only board. The top-10 list stays all-time
+ * (as before); the four top-3 lists are the last 14 days.
  */
 async function handleTopCommand(
   interaction: ChatInputCommandInteraction,
@@ -2748,11 +2759,8 @@ async function handleTopCommand(
 ): Promise<void> {
   const guild = interaction.guild!;
   const settings = store.get(guild.id);
-  const top = activity.getTopCrews(
-    guild.id,
-    Object.keys(settings.fgRoles),
-    10,
-  );
+  const roleIds = Object.keys(settings.fgRoles);
+  const top = activity.getTopCrews(guild.id, roleIds, 10);
   if (top.length === 0) {
     await replyText(
       interaction,
@@ -2761,28 +2769,164 @@ async function handleTopCommand(
     );
     return;
   }
-  const lines = top.map((entry, index) => {
-    const role = guild.roles.cache.get(entry.roleId);
-    const name = role
-      ? roleDisplayName(role)
-      : `Deleted role \`${entry.roleId}\``;
-    return `${index + 1}. ${name} — ${entry.points} pts (${entry.messages} messages, ${formatVcDuration(entry.vcSeconds)} in VC)`;
-  });
+  const roleNameOf = (roleId: string): string => {
+    const role = guild.roles.cache.get(roleId);
+    return role ? roleDisplayName(role) : `Deleted role \`${roleId}\``;
+  };
+  const dates14 = rangeDates(Date.now(), 14);
+  const topMessages = activity.getTopCrewsByStat(
+    guild.id,
+    roleIds,
+    3,
+    dates14,
+    "messages",
+  );
+  const topVoice = activity.getTopCrewsByStat(
+    guild.id,
+    roleIds,
+    3,
+    dates14,
+    "vcSeconds",
+  );
+  const topChannels = activity.getTopChannels(guild.id, dates14, 3);
+  const fields: WildField[] = [
+    {
+      name: "Top Message Crews",
+      value:
+        topMessages.length > 0
+          ? topMessages
+              .map(
+                (entry, index) =>
+                  `${index + 1}. ${roleNameOf(entry.roleId)} — ${formatCount(entry.messages)} messages`,
+              )
+              .join("\n")
+          : "No activity yet.",
+    },
+    {
+      name: "Top Voice Crews",
+      value:
+        topVoice.length > 0
+          ? topVoice
+              .map(
+                (entry, index) =>
+                  `${index + 1}. ${roleNameOf(entry.roleId)} — ${formatHours(entry.vcSeconds)}`,
+              )
+              .join("\n")
+          : "No activity yet.",
+    },
+    {
+      name: "Top Message Channels",
+      value:
+        topChannels.text.length > 0
+          ? topChannels.text
+              .map(
+                (entry, index) =>
+                  `${index + 1}. ${textChannelStatLine(entry.channelId, entry.messages, guild)}`,
+              )
+              .join("\n")
+          : "No activity yet.",
+    },
+    {
+      name: "Top Voice Channels",
+      value:
+        topChannels.voice.length > 0
+          ? topChannels.voice
+              .map(
+                (entry, index) =>
+                  `${index + 1}. ${voiceChannelStatLine(entry.channelId, entry.vcSeconds, guild)}`,
+              )
+              .join("\n")
+          : "No activity yet.",
+    },
+    {
+      name: "Top 10 crews — all time",
+      value: top
+        .map(
+          (entry, index) =>
+            `${index + 1}. ${roleNameOf(entry.roleId)} — ${entry.points} pts (${formatCount(entry.messages)} messages, ${formatVcDuration(entry.vcSeconds)} in VC)`,
+        )
+        .join("\n"),
+    },
+  ];
   await interaction.reply({
-    embeds: [wildEmbed("Top FG roles", lines.join("\n"))],
+    embeds: [
+      wildFieldEmbed("Top FG roles", fields, undefined, {
+        footerText: "Server Lookback: Last 14 days",
+      }),
+    ],
     ephemeral: true,
     allowedMentions: { parse: [] },
   });
 }
 
+/** Resolve a channel's name for the boards; null when it is gone. */
+function resolveBoardChannel(
+  guild: Guild,
+  channelId: string,
+): { id: string; name: string } | null {
+  try {
+    const channel = (
+      guild as unknown as {
+        channels?: { cache?: { get?: (id: string) => unknown } };
+      }
+    ).channels?.cache?.get?.(channelId) as
+      | { id?: string; name?: string }
+      | null
+      | undefined;
+    if (!channel || typeof channel.name !== "string") return null;
+    return {
+      id: typeof channel.id === "string" ? channel.id : channelId,
+      name: channel.name,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * /fg me [@user] — the individual activity card (Statbot's `s?me` /
- * `s?u` parallel). No argument = your own card; with @user = that
- * person's card. Shows their FG role, their rank inside their crew
- * by all-time total score, and messages + VC time for today, the
- * last 7 days, and the last 30 days (UTC days). Plain names, no
- * pings. Open to everyone; a person with no FG role gets the plain
- * error — there is nothing to track for them.
+ * A top text channel line: a real channel mention when the channel
+ * still exists, "#<id>" when it is gone. A mention never pings
+ * anyone — it just renders as #name.
+ */
+function textChannelStatLine(
+  channelId: string,
+  messages: number,
+  guild: Guild,
+): string {
+  const channel = resolveBoardChannel(guild, channelId);
+  const shown = channel ? `<#${channel.id}>` : `#${channelId}`;
+  return `${shown} — ${formatCount(messages)} messages`;
+}
+
+/** A top voice channel line: the plain name, or the id when it is gone. */
+function voiceChannelStatLine(
+  channelId: string,
+  vcSeconds: number,
+  guild: Guild,
+): string {
+  const channel = resolveBoardChannel(guild, channelId);
+  const shown = channel ? channel.name : channelId;
+  return `${shown} — ${formatHours(vcSeconds)}`;
+}
+
+/**
+ * /fg me [@user] — the individual activity board (Statbot's `s?me` /
+ * `s?u` parallel): author line with the member's avatar, Created On
+ * / Joined On, server ranks, 1d/7d/14d messages and voice, top
+ * channels, and text sparklines over the last 14 days. No argument
+ * = your own board; with @user = that person's board. Messages,
+ * voice, ranks, and top channels are per-person across all their FG
+ * roles (one person, one count); the FG role shown and the rank
+ * inside the crew stay tied to the crew their activity credits
+ * (their main FG role). Plain names, no pings. Open to everyone; a
+ * person with no FG role gets the plain error — there is nothing to
+ * track for them. The board is a 14-day lookback: the old all-time
+ * total and the 30-day window are gone.
+ *
+ * Deliberately not copied from Statbot: the Applications & Emoji
+ * box (Wild does not track app or emoji usage), and the drawn
+ * Message-vs-Voice chart — Discord embeds cannot draw a chart
+ * image, so the Charts field is two text sparklines instead.
  */
 async function handleMeCommand(
   interaction: ChatInputCommandInteraction,
@@ -2804,9 +2948,9 @@ async function handleMeCommand(
     );
     return;
   }
-  // The card shows the role the member's activity credits: their
+  // The board shows the role the member's activity credits: their
   // main FG role (see resolveMainFgRole) — the same rule the tracker
-  // uses, so the card and the stats never disagree.
+  // uses, so the board and the stats never disagree.
   const roleId = creditedFgRoleId(target, settings);
   if (!roleId) {
     await replyText(
@@ -2822,44 +2966,94 @@ async function handleMeCommand(
     ? roleDisplayName(role)
     : `Deleted role \`${roleId}\``;
   const now = Date.now();
-  const total = activity.getTotals(guild.id, roleId, targetId);
+  const dates1 = rangeDates(now, 1);
+  const dates7 = rangeDates(now, 7);
+  const dates14 = rangeDates(now, 14);
+  const day = activity.getUserRangeStatsAllRoles(guild.id, targetId, dates1);
+  const week = activity.getUserRangeStatsAllRoles(guild.id, targetId, dates7);
+  const fortnight = activity.getUserRangeStatsAllRoles(
+    guild.id,
+    targetId,
+    dates14,
+  );
   const rank = activity.getCrewRank(guild.id, roleId, targetId);
-  const today = activity.getUserRangeStats(
-    guild.id,
-    roleId,
-    targetId,
-    rangeDates(now, 1),
-  );
-  const week = activity.getUserRangeStats(
-    guild.id,
-    roleId,
-    targetId,
-    rangeDates(now, 7),
-  );
-  const month = activity.getUserRangeStats(
-    guild.id,
-    roleId,
-    targetId,
-    rangeDates(now, 30),
-  );
-  const rangeLine = (stats: { messages: number; vcSeconds: number }): string =>
-    `${stats.messages} messages, ${formatVcDuration(stats.vcSeconds)} in VC`;
+  const serverRanks = activity.getServerRanks(guild.id, targetId, dates14);
+  const topChannels = activity.getUserTopChannels(guild.id, targetId, dates14);
+  const series = activity.getUserDailySeries(guild.id, targetId, dates14);
+  const createdRaw = (target as { user?: { createdAt?: unknown } }).user
+    ?.createdAt;
+  const createdAt =
+    createdRaw instanceof Date && !Number.isNaN(createdRaw.getTime())
+      ? createdRaw
+      : null;
+  const joinedRaw = (target as { joinedAt?: unknown }).joinedAt;
+  const joinedAt =
+    joinedRaw instanceof Date && !Number.isNaN(joinedRaw.getTime())
+      ? joinedRaw
+      : null;
+  const avatarUrl =
+    typeof target.displayAvatarURL === "function"
+      ? target.displayAvatarURL()
+      : undefined;
+  const fields: WildField[] = [];
+  // Dates are omitted, never invented, when the data has none.
+  if (createdAt) {
+    fields.push({
+      name: "Created On",
+      value: formatStatbotDate(createdAt),
+      inline: true,
+    });
+  }
+  if (joinedAt) {
+    fields.push({
+      name: "Joined On",
+      value: formatStatbotDate(joinedAt),
+      inline: true,
+    });
+  }
+  fields.push({
+    name: "Server Ranks",
+    value: `Message ${serverRanks.message ? `#${serverRanks.message.rank}` : "—"}\nVoice ${serverRanks.voice ? `#${serverRanks.voice.rank}` : "—"}`,
+  });
+  fields.push({
+    name: "Rank in crew",
+    value: rank ? `#${rank.rank} of ${rank.of}` : "Not ranked yet",
+  });
+  fields.push({
+    name: "Messages",
+    value: `1d ${formatCount(day.messages)} messages\n7d ${formatCount(week.messages)} messages\n14d ${formatCount(fortnight.messages)} messages`,
+  });
+  fields.push({
+    name: "Voice Activity",
+    value: `1d ${formatHours(day.vcSeconds)}\n7d ${formatHours(week.vcSeconds)}\n14d ${formatHours(fortnight.vcSeconds)}`,
+  });
+  const channelLines: string[] = [];
+  if (topChannels.text) {
+    channelLines.push(
+      textChannelStatLine(topChannels.text.channelId, topChannels.text.messages, guild),
+    );
+  }
+  if (topChannels.voice) {
+    channelLines.push(
+      voiceChannelStatLine(topChannels.voice.channelId, topChannels.voice.vcSeconds, guild),
+    );
+  }
+  fields.push({
+    name: "Top Channels",
+    value:
+      channelLines.length > 0 ? channelLines.join("\n") : "No activity yet.",
+  });
+  fields.push({
+    name: "Charts",
+    value: `Messages\n${sparkline(series.map((entry) => entry.messages))}\nVoice\n${sparkline(series.map((entry) => entry.vcSeconds))}`,
+  });
   await interaction.reply({
     embeds: [
-      wildFieldEmbed(`Stats for ${memberDisplayName(target)}`, [
-        { name: "FG role", value: roleName },
-        {
-          name: "Total",
-          value: `${total.points} pts (${rangeLine(total)})`,
-        },
-        {
-          name: "Rank in crew",
-          value: rank ? `#${rank.rank} of ${rank.of}` : "Not ranked yet",
-        },
-        { name: "Today", value: rangeLine(today) },
-        { name: "Last 7 days", value: rangeLine(week) },
-        { name: "Last 30 days", value: rangeLine(month) },
-      ]),
+      wildFieldEmbed(roleName, fields, undefined, {
+        authorName: memberDisplayName(target),
+        thumbnailUrl: avatarUrl,
+        footerText: "Server Lookback: Last 14 days",
+      }),
     ],
     ephemeral: true,
     allowedMentions: { parse: [] },
@@ -3066,6 +3260,9 @@ function vcRotationSummary(result: FgVcRotationResult): string {
   if (result.created.length > 0) lines.push(`Created: ${names(result.created)}`);
   if (result.deleted.length > 0) lines.push(`Removed: ${names(result.deleted)}`);
   if (result.renamed.length > 0) lines.push(`Renamed: ${names(result.renamed)}`);
+  if (result.updated.length > 0) {
+    lines.push(`Visibility fixed: ${names(result.updated)}`);
+  }
   if (result.skipped.length > 0) {
     lines.push(
       `Skipped: ${result.skipped.map((entry) => `${entry.roleName} (${entry.reason})`).join(", ")}`,
@@ -3075,6 +3272,7 @@ function vcRotationSummary(result: FgVcRotationResult): string {
     result.created.length === 0 &&
     result.deleted.length === 0 &&
     result.renamed.length === 0 &&
+    result.updated.length === 0 &&
     result.skipped.length === 0
   ) {
     lines.push("No changes — no FG role has activity in the last 7 days.");

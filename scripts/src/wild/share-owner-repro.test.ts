@@ -297,28 +297,35 @@ function createHarness(options: {
   ]);
 
   // Counts every offer attempt (the sends with buttons), including the
-  // one retry the handler makes for retryable errors.
+  // one retry the handler makes for retryable errors. The offer now
+  // goes out by editing the prefix defer's interim message, so an
+  // edit carrying buttons counts as an offer attempt exactly like a
+  // send did — otherwise the failure tests could never fail the
+  // offer at all.
   let offerAttempts = 0;
+  const attemptOfferSend = (messageOptions: Record<string, unknown>): void => {
+    const components = messageOptions.components as Array<unknown> | undefined;
+    if (!components || components.length === 0) return;
+    offerAttempts++;
+    const failCount =
+      options.failOfferSendAttempts ??
+      (options.failOfferSend ? Number.POSITIVE_INFINITY : 0);
+    if (offerAttempts <= failCount) {
+      throw options.offerSendError
+        ? options.offerSendError()
+        : new Error("DiscordAPIError[50013]: Missing Permissions");
+    }
+  };
 
   const channel = {
     id: CHANNEL_ID,
     type: ChannelType.GuildText,
     send: async (messageOptions: Record<string, unknown>) => {
-      // The offer is the only send with buttons; fail exactly the first
-      // N of those to model a Discord API failure on the offer send.
-      // The specific error reply that follows has no buttons and goes
-      // through.
-      if (messageOptions.components !== undefined) {
-        offerAttempts++;
-        const failCount =
-          options.failOfferSendAttempts ??
-          (options.failOfferSend ? Number.POSITIVE_INFINITY : 0);
-        if (offerAttempts <= failCount) {
-          throw options.offerSendError
-            ? options.offerSendError()
-            : new Error("DiscordAPIError[50013]: Missing Permissions");
-        }
-      }
+      // The offer is the only message with buttons; fail exactly the
+      // first N of those to model a Discord API failure on the offer
+      // send. The specific error reply that follows has no buttons and
+      // goes through.
+      attemptOfferSend(messageOptions);
       const handlers: Record<string, Array<(...args: unknown[]) => unknown>> = {};
       const collector = {
         on: (event: string, fn: (...args: unknown[]) => unknown) => {
@@ -344,6 +351,7 @@ function createHarness(options: {
           sentMessage.deleted = true;
         },
         edit: async (editOptions: Record<string, unknown>) => {
+          attemptOfferSend(editOptions);
           (sentMessage.edits as Array<Record<string, unknown>>).push(editOptions);
           return sentMessage;
         },
@@ -421,6 +429,18 @@ function sentText(sent: Array<Record<string, unknown>>): string {
     .join("\n");
 }
 
+/**
+ * The offer as the user sees it: the share offer now arrives as an
+ * edit of the prefix defer's interim "Checking…" message, so the
+ * offer's content/embeds/components/allowedMentions live in the
+ * message's first edit, not on the message itself.
+ */
+function offerAsSent(sentMessage: Record<string, unknown>): Record<string, unknown> {
+  const edits = sentMessage.edits as Array<Record<string, unknown>>;
+  if (edits.length === 0) return sentMessage;
+  return { ...sentMessage, ...edits[0] };
+}
+
 function assertNoGenericError(harness: Harness): void {
   assert.equal(
     /couldn't complete that command/i.test(sentText(harness.sent)),
@@ -454,12 +474,13 @@ test("repro: owner shares their own FG role via ,fg share (real Collection + rea
     // embed follows in the same message — role mention (line 1) and
     // the question naming the owner's server display name (line 2).
     // No emoji anywhere.
-    assert.equal(harness.sent[0].content, `<@${OTHER_ID}>`);
+    const offer = offerAsSent(harness.sent[0]);
+    assert.equal(offer.content, `<@${OTHER_ID}>`);
     assert.equal(
-      offerEmbedDescription(harness.sent[0]),
+      offerEmbedDescription(offer),
       `<@&${FG_ROLE_ID}>\nWould you like to accept Owner's FG role?`,
     );
-    assert.deepEqual(offerButtons(harness.sent[0]), [
+    assert.deepEqual(offerButtons(offer), [
       { customId: "fg-share:approve", label: "Approve", style: ButtonStyle.Success },
       { customId: "fg-share:decline", label: "Decline", style: ButtonStyle.Danger },
     ]);
@@ -489,8 +510,9 @@ test("repro: offer names the owner's server display name (nickname), not their u
     assert.equal(await handlePrefixMessage(harness.message as never, store), true);
     assertNoGenericError(harness);
     assert.equal(harness.sent.length, 1);
-    assert.equal(harness.sent[0].content, `<@${OTHER_ID}>`);
-    const description = offerEmbedDescription(harness.sent[0]);
+    const offer = offerAsSent(harness.sent[0]);
+    assert.equal(offer.content, `<@${OTHER_ID}>`);
+    const description = offerEmbedDescription(offer);
     assert.equal(
       description,
       `<@&${FG_ROLE_ID}>\nWould you like to accept BossNick's FG role?`,
@@ -565,6 +587,46 @@ test("repro: target taps Decline → no role added, offer edits to declined", as
   }
 });
 
+test("regression: a stranger clicking the offer whose reply fails does not crash the share", async () => {
+  const { store } = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: OWNER_ID },
+      fgRoles: { [FG_ROLE_ID]: fgAccess() },
+    }),
+  );
+  const harness = createHarness({
+    content: `,fg share <@${OTHER_ID}>`,
+    authorId: OWNER_ID,
+    settings: makeSettings(),
+  });
+  try {
+    assert.equal(await handlePrefixMessage(harness.message as never, store), true);
+    assert.equal(harness.collectors.length, 1);
+    // A stranger (not the target) clicks Approve, and the polite
+    // "not for you" reply fails (lost interaction). Before the fix
+    // this was an unhandled rejection inside the collector listener
+    // — and with no process-level handler, Node would crash the bot.
+    const stranger = makeButton("fg-share:approve", USER_ID);
+    stranger.reply = async () => {
+      throw new Error("Unknown interaction");
+    };
+    await harness.collectors[0].fireCollect(stranger);
+    // No throw, no generic error, and the offer is still live: the
+    // real target can still accept afterwards.
+    assertNoGenericError(harness);
+    const approve = makeButton("fg-share:approve", OTHER_ID);
+    await harness.collectors[0].fireCollect(approve);
+    assert.equal(approve.updates.length, 1);
+    assert.equal(
+      approve.updates[0].content,
+      `<@${OTHER_ID}> accepted <@&${FG_ROLE_ID}>.`,
+    );
+    assert.equal(harness.holdsRole(OTHER_ID, FG_ROLE_ID), true);
+  } finally {
+    harness.restoreConsole();
+  }
+});
+
 test("repro: offer expires after 5 minutes → plain expired message, buttons gone", async () => {
   const { store } = createStore(
     makeSettings({
@@ -583,14 +645,16 @@ test("repro: offer expires after 5 minutes → plain expired message, buttons go
     assert.equal(harness.collectors.length, 1);
     await harness.collectors[0].fireEnd("time");
     const edits = harness.sent[0].edits as Array<Record<string, unknown>>;
-    assert.equal(edits.length, 1);
+    // Edit 0 is the offer itself (the edit that replaced the interim
+    // "Checking…" message); edit 1 is the expiry end-state.
+    assert.equal(edits.length, 2);
     assert.equal(
-      edits[0].content,
+      edits[1].content,
       `<@${OWNER_ID}>'s offer of <@&${FG_ROLE_ID}> to <@${OTHER_ID}> expired without a response.`,
     );
-    assert.deepEqual(edits[0].components, []);
+    assert.deepEqual(edits[1].components, []);
     // The end state clears the offer embed.
-    assert.deepEqual(edits[0].embeds, []);
+    assert.deepEqual(edits[1].embeds, []);
   } finally {
     harness.restoreConsole();
   }
@@ -618,10 +682,12 @@ test("repro: share offer, accept, and expiry never combine parse with an explici
   try {
     assert.equal(await handlePrefixMessage(harness.message as never, store), true);
     assertNoGenericError(harness);
-    // The offer itself (prefix reply → channel.send).
-    assert.deepEqual(harness.sent[0].allowedMentions, { users: [OTHER_ID] });
+    // The offer itself (prefix reply → the edit of the interim
+    // "Checking…" message).
+    const offer = offerAsSent(harness.sent[0]);
+    assert.deepEqual(offer.allowedMentions, { users: [OTHER_ID] });
     assert.equal(
-      "parse" in ((harness.sent[0].allowedMentions ?? {}) as Record<string, unknown>),
+      "parse" in ((offer.allowedMentions ?? {}) as Record<string, unknown>),
       false,
     );
     // The accept end-state (button.update via endOffer).
@@ -647,10 +713,11 @@ test("repro: share offer, accept, and expiry never combine parse with an explici
     assertNoGenericError(harness2);
     await harness2.collectors[0].fireEnd("time");
     const edits = harness2.sent[0].edits as Array<Record<string, unknown>>;
-    assert.equal(edits.length, 1);
-    assert.deepEqual(edits[0].allowedMentions, { users: [OTHER_ID] });
+    // Edit 0 is the offer itself; edit 1 is the expiry end-state.
+    assert.equal(edits.length, 2);
+    assert.deepEqual(edits[1].allowedMentions, { users: [OTHER_ID] });
     assert.equal(
-      "parse" in ((edits[0].allowedMentions ?? {}) as Record<string, unknown>),
+      "parse" in ((edits[1].allowedMentions ?? {}) as Record<string, unknown>),
       false,
     );
   } finally {
@@ -679,9 +746,10 @@ test("repro: authed non-owner shares someone else's role → question names the 
     assert.equal(await handlePrefixMessage(harness.message as never, store), true);
     assertNoGenericError(harness);
     assert.equal(harness.sent.length, 1);
-    assert.equal(harness.sent[0].content, `<@${OTHER_ID}>`);
+    const offer = offerAsSent(harness.sent[0]);
+    assert.equal(offer.content, `<@${OTHER_ID}>`);
     assert.equal(
-      offerEmbedDescription(harness.sent[0]),
+      offerEmbedDescription(offer),
       `<@&${FG_ROLE_ID}>\nWould you like to accept Owner's FG role?`,
     );
     const approve = makeButton("fg-share:approve", OTHER_ID);
@@ -784,9 +852,10 @@ test("repro: target already holds an FG role gets the offer (multi-hold)", async
     assert.equal(await handlePrefixMessage(harness.message as never, store), true);
     assertNoGenericError(harness);
     assert.equal(harness.sent.length, 1);
-    assert.equal(harness.sent[0].content, `<@${OTHER_ID}>`);
+    const offer = offerAsSent(harness.sent[0]);
+    assert.equal(offer.content, `<@${OTHER_ID}>`);
     assert.equal(
-      offerEmbedDescription(harness.sent[0]),
+      offerEmbedDescription(offer),
       `<@&${FG_ROLE_ID}>\nWould you like to accept Owner's FG role?`,
     );
     assert.equal(harness.collectors.length, 1);
@@ -872,11 +941,16 @@ test("regression: offer send fails → retried once, then specific reply naming 
       /Couldn't send the FG role offer\. Check the bot can send messages in this channel and try again\./,
     );
     // The offer was attempted twice (first try + the one retry) and
-    // never went out, and the only message sent is the specific error
-    // reply — with no buttons on it.
+    // never went out. Two messages were sent: the interim "Checking…"
+    // message from the defer, deleted again when the error follow-up
+    // replaced it, and the specific error reply itself — with no
+    // buttons on it. The error is the only message left visible.
     assert.equal(harness.offerAttempts, 2);
-    assert.equal(harness.sent.length, 1);
-    assert.equal(harness.sent[0].components, undefined);
+    assert.equal(harness.sent.length, 2);
+    assert.equal(harness.sent[0].deleted, true);
+    const visible = harness.sent.filter((m) => !m.deleted);
+    assert.equal(visible.length, 1);
+    assert.equal(visible[0].components, undefined);
     assert.match(
       harness.loggedErrors.join("\n"),
       /\[wild\] fg share: could not send the offer:/,
@@ -917,12 +991,13 @@ test("regression: offer send fails once with a retryable error → retried and t
     assertNoGenericError(harness);
     assert.equal(harness.offerAttempts, 2);
     assert.equal(harness.sent.length, 1);
-    assert.equal(harness.sent[0].content, `<@${OTHER_ID}>`);
+    const offer = offerAsSent(harness.sent[0]);
+    assert.equal(offer.content, `<@${OTHER_ID}>`);
     assert.equal(
-      offerEmbedDescription(harness.sent[0]),
+      offerEmbedDescription(offer),
       `<@&${FG_ROLE_ID}>\nWould you like to accept Owner's FG role?`,
     );
-    assert.deepEqual(offerButtons(harness.sent[0]), [
+    assert.deepEqual(offerButtons(offer), [
       { customId: "fg-share:approve", label: "Approve", style: ButtonStyle.Success },
       { customId: "fg-share:decline", label: "Decline", style: ButtonStyle.Danger },
     ]);
@@ -969,7 +1044,12 @@ test("regression: offer send fails with a 4xx Discord error → never retried", 
       /Couldn't send the FG role offer\. Check the bot can send messages in this channel and try again\./,
     );
     assert.equal(harness.offerAttempts, 1);
-    assert.equal(harness.sent.length, 1);
+    // The interim "Checking…" message was deleted when the error
+    // follow-up replaced it; the error reply is the only message
+    // left visible.
+    assert.equal(harness.sent.length, 2);
+    assert.equal(harness.sent[0].deleted, true);
+    assert.equal(harness.sent.filter((m) => !m.deleted).length, 1);
     assert.match(harness.loggedErrors.join("\n"), /code=50035/);
     assert.match(harness.loggedErrors.join("\n"), /status=400/);
   } finally {
@@ -1005,7 +1085,12 @@ test("regression: offer send fails twice with a retryable error → specific rep
       /Couldn't send the FG role offer\. Check the bot can send messages in this channel and try again\./,
     );
     assert.equal(harness.offerAttempts, 2);
-    assert.equal(harness.sent.length, 1);
+    // The interim "Checking…" message was deleted when the error
+    // follow-up replaced it; the error reply is the only message
+    // left visible.
+    assert.equal(harness.sent.length, 2);
+    assert.equal(harness.sent[0].deleted, true);
+    assert.equal(harness.sent.filter((m) => !m.deleted).length, 1);
     assert.match(
       harness.loggedErrors.join("\n"),
       /\[wild\] fg share: could not send the offer:/,

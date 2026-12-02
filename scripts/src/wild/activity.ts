@@ -250,7 +250,10 @@ export function formatHoursOneDecimal(vcSeconds: number): string {
  * credited per minute on the 60s heartbeat.
  */
 export function formatHoursCompact(vcSeconds: number): string {
-  return `${(vcSeconds / 3600).toFixed(1).replace(/\.0$/, "")}h`;
+  // Floor to one decimal, never round up: 59m59s of voice is "0.9h",
+  // not "1h" — rounding up would credit an hour not yet earned.
+  const floored = Math.floor((vcSeconds / 3600) * 10) / 10;
+  return `${floored.toFixed(1).replace(/\.0$/, "")}h`;
 }
 
 /** "1 message" / "29 messages" — comma-separated, correct singular/plural. */

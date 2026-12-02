@@ -385,11 +385,13 @@ function parseSettings(value: unknown, guildId: string): GuildSettings {
   }
 
   const candidate = value as Record<string, unknown>;
+  // Only the enforcement flag is strictly validated here.
+  // protectedRoleIds / allowedUserIds default to [] when absent (an
+  // old or hand-edited config without them loads as "nothing
+  // protected yet", instead of refusing to start the whole bot).
+  // A present-but-malformed value still throws — and load() skips
+  // just that guild instead of bricking every guild.
   if (
-    !Array.isArray(candidate.protectedRoleIds) ||
-    !candidate.protectedRoleIds.every(isSnowflake) ||
-    !Array.isArray(candidate.allowedUserIds) ||
-    !candidate.allowedUserIds.every(isSnowflake) ||
     !(
       candidate.enforcementEnabled === undefined ||
       typeof candidate.enforcementEnabled === "boolean"
@@ -399,8 +401,16 @@ function parseSettings(value: unknown, guildId: string): GuildSettings {
   }
 
   return {
-    protectedRoleIds: [...candidate.protectedRoleIds],
-    allowedUserIds: [...candidate.allowedUserIds],
+    protectedRoleIds: parseOptionalSnowflakeArray(
+      candidate.protectedRoleIds,
+      "protectedRoleIds",
+      guildId,
+    ),
+    allowedUserIds: parseOptionalSnowflakeArray(
+      candidate.allowedUserIds,
+      "allowedUserIds",
+      guildId,
+    ),
     allowedRoleIds: parseOptionalSnowflakeArray(
       candidate.allowedRoleIds,
       "allowedRoleIds",
@@ -538,11 +548,26 @@ export class ConfigStore {
       throw new Error("Wild's saved settings file has an unsupported format.");
     }
 
+    // One bad guild must never brick the whole bot: skip it, log
+    // why, and keep the rest. That guild starts with empty settings
+    // (nothing protected, nobody whitelisted) until it is set up
+    // again — a loud log line, not a crash loop on Railway.
     for (const [guildId, settings] of Object.entries(parsed.guilds)) {
       if (!isSnowflake(guildId)) {
-        throw new Error("Wild's saved settings contain an invalid server ID.");
+        console.error(
+          `[wild] skipping saved settings for invalid server ID ${guildId}.`,
+        );
+        continue;
       }
-      this.settings.set(guildId, parseSettings(settings, guildId));
+      try {
+        this.settings.set(guildId, parseSettings(settings, guildId));
+      } catch (error) {
+        console.error(
+          `[wild] skipping saved settings for server ${guildId}: ` +
+            `${error instanceof Error ? error.message : String(error)} ` +
+            `That server starts with empty settings — run /protect and /whitelist again to re-set it up.`,
+        );
+      }
     }
   }
 

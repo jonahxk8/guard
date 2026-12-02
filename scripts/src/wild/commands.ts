@@ -487,19 +487,44 @@ async function handleBlacklistList(
     return;
   }
   const entries = blacklistEntries(settings);
-  const rows: BlacklistListRow[] = [];
-  for (const { userId, roleId } of entries) {
-    const entryMember = await guild.members.fetch(userId).catch(() => null);
-    const role = guild.roles.cache.get(roleId);
-    rows.push({
-      userId,
-      roleId,
-      userName: entryMember ? memberDisplayName(entryMember) : `Unknown member \`${userId}\``,
-      roleName: role ? roleDisplayName(role) : `Deleted role \`${roleId}\``,
-    });
+  // Defer FIRST: the entry fetches below are one REST round-trip per
+  // blacklist entry, which outlasts Discord's 3-second slash window
+  // with more than a handful of entries. The list is sent by editing
+  // the deferred reply; the prefix adapter answers the defer
+  // immediately with a "Checking…" message and edits it with the
+  // list. The fetches run in parallel, like /fg list already does.
+  let deferred = false;
+  if (typeof interaction.deferReply === "function") {
+    await interaction.deferReply({ ephemeral: true });
+    deferred = true;
   }
+  const listReply = async (
+    options: Parameters<ChatInputCommandInteraction["reply"]>[0],
+  ): Promise<void> => {
+    if (deferred) {
+      await interaction.editReply(
+        options as Parameters<ChatInputCommandInteraction["editReply"]>[0],
+      );
+    } else {
+      await interaction.reply(options);
+    }
+  };
+  const rows: BlacklistListRow[] = await Promise.all(
+    entries.map(async ({ userId, roleId }) => {
+      const entryMember = await guild.members.fetch(userId).catch(() => null);
+      const role = guild.roles.cache.get(roleId);
+      return {
+        userId,
+        roleId,
+        userName: entryMember
+          ? memberDisplayName(entryMember)
+          : `Unknown member \`${userId}\``,
+        roleName: role ? roleDisplayName(role) : `Deleted role \`${roleId}\``,
+      };
+    }),
+  );
   if (rows.length === 0) {
-    await interaction.reply({
+    await listReply({
       embeds: [wildFieldEmbed("Blacklist", [], "The blacklist is empty.")],
       ephemeral: true,
       allowedMentions: { parse: [] },
@@ -508,7 +533,7 @@ async function handleBlacklistList(
   }
   const ownerId = interaction.user.id;
   const firstPage = buildBlacklistListPage(rows, 1);
-  await interaction.reply({
+  await listReply({
     embeds: [
       wildFieldEmbed(firstPage.title, firstPage.fields),
     ],
@@ -686,10 +711,13 @@ async function handleStatusCommand(
     !botMember?.permissions.has(PermissionFlagsBits.ManageRoles) ? "Manage Roles" : null,
     !botMember?.permissions.has(PermissionFlagsBits.ViewAuditLog) ? "View Audit Log" : null,
   ].filter((permission): permission is string => permission !== null);
+  // The bot must be able to manage every role it watches: protected
+  // roles AND FG roles (startup checks the same union). A "Ready"
+  // while an FG role sits above the bot would be a lie.
   const unmanageableRoleIds = getUnmanageableRoleIds(
     guild,
     botMember,
-    settings.protectedRoleIds,
+    [...new Set([...settings.protectedRoleIds, ...Object.keys(settings.fgRoles)])],
   );
   const guardReady =
     missingPermissions.length === 0 && unmanageableRoleIds.length === 0;

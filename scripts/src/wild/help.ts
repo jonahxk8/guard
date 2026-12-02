@@ -97,6 +97,13 @@ export interface HelpCapabilities {
   listedSharer: boolean;
   /** May share at least one FG role (owner/whitelisted/FG owner/listed). */
   canShareAny: boolean;
+  /**
+   * May kick from at least one FG role: owns one, is listed as a
+   * sharer, or is whitelisted. Deliberately NOT owner/admin — the
+   * /fg kick handler excludes the server owner and staff admins
+   * (resolveKickRole), so help must not show it to them.
+   */
+  canKickAny: boolean;
   /** May auth others for at least one FG role (owner/whitelisted/FG owner). */
   canAuthAny: boolean;
   /** Owner, staff admin, or whitelisted. */
@@ -124,6 +131,8 @@ export function deriveCaps(
     canShareAny:
       partial.canShareAny ??
       (owner || admin || whitelisted || ownsFgRole || listedSharer),
+    canKickAny:
+      partial.canKickAny ?? (whitelisted || ownsFgRole || listedSharer),
     canAuthAny:
       partial.canAuthAny ?? (owner || admin || whitelisted || ownsFgRole),
     privileged,
@@ -265,6 +274,7 @@ export type HelpGate =
   | "fgOwnerOrPrivileged"
   | "holdsFgRole"
   | "canShare"
+  | "canKick"
   | "canAuth"
   | "everyone";
 
@@ -301,6 +311,11 @@ export function canSeeEntry(
       return caps.holdsFgRole;
     case "canShare":
       return caps.canShareAny;
+    case "canKick":
+      // Kicking is owner-or-listed-sharer-or-whitelisted only: the
+      // server owner and staff admins cannot kick (resolveKickRole),
+      // so they must not see the command either.
+      return caps.canKickAny;
     case "canAuth":
       return caps.canAuthAny;
   }
@@ -480,7 +495,7 @@ const FG_ENTRIES: HelpEntry[] = [
     purpose: "Remove a member from your FG role",
     example: "/fg kick @Alex",
     examplePrefix: ",fg kick @Alex",
-    gate: "canShare",
+    gate: "canKick",
   },
   {
     key: "fg auth add",

@@ -496,12 +496,17 @@ function createBlockedAssignmentEmbed(
   if (actionNeeded) {
     fields.push({ name: "Action needed", value: actionNeeded });
   }
+  // The description must not claim a removal that didn't happen: when
+  // actionNeeded is set the role is STILL on the member (removal
+  // failed, or the member couldn't be fetched to remove it).
   return wildFieldEmbed(
     blacklistNote === "only"
       ? "Blacklisted role assignment"
       : "Unauthorized role assignment",
     fields,
-    `Bot removed watched role(s) from <@${memberId}>.`,
+    actionNeeded
+      ? `Watched role(s) are still on <@${memberId}> — see Action needed above.`
+      : `Bot removed watched role(s) from <@${memberId}>.`,
   );
 }
 

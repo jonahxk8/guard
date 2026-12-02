@@ -72,6 +72,21 @@ export function isUnknownMemberError(error: unknown): boolean {
 }
 
 /**
+ * Did a message fetch/edit fail because Discord says the message does
+ * not exist (10008 Unknown Message)? Only that means the message was
+ * deleted — any other failure (network, 5xx, missing permission) is
+ * transient, and re-posting on it would orphan the old message and
+ * duplicate the board on every refresh.
+ */
+export function isUnknownMessageError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: unknown }).code === 10008
+  );
+}
+
+/**
  * Is this error worth one retry of the send that failed? A 4xx Discord
  * error is deterministic — bad payload, missing permission, unknown
  * interaction — and retrying it is pointless. Anything else (a 5xx,
@@ -94,9 +109,10 @@ export function isRetryableDiscordError(error: unknown): boolean {
  * application did not respond", so the interaction is deferred
  * ephemerally and the deferred reply is then deleted — the user briefly
  * sees "thinking" and then nothing: no error, no message. Prefix: the
- * adapter's fake interaction has no deferReply/deleteReply, so this is
- * a no-op there and the handler simply never replies; the user's
- * command message is still deleted by handlePrefixMessage as usual.
+ * adapter's fake interaction defers with a short "Checking…" message
+ * and deletes it again right away, so the user sees nothing there
+ * either (at most a sub-second flicker); the user's command message is
+ * still deleted by handlePrefixMessage as usual.
  *
  * Only call this from an authorisation gate, before any other reply or
  * defer — never after a handler has already answered, and never for a

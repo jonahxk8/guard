@@ -203,18 +203,17 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
   Prev/Next buttons (caller-only, buttons disable after 5 minutes
   and leave the last page visible). Page 1 = last 1 day, page 2 =
   last 7 days, page 3 = last 14 days; each page shows only that
-  window: Messages, Voice Activity, Server Ranks for that window,
-  and Rank in crew. The header stays Statbot-style: author = the
+  window: Messages, Voice Activity, and Rank in crew. The header stays Statbot-style: author = the
   member's server display name, title = their credited FG role,
   thumbnail = their avatar; the footer labels the page ("1d — Page
   1/3", and so on). Numbers are minimalist: messages
   comma-separated with correct singular/plural ("1 message", "29
   messages"), voice as compact hours ("0h", "2h", "12.5h"). Cut
   from the old card: the sparklines/charts, Top Channels, Created
-  On / Joined On, and the "Server Lookback" footer. Open to
-  everyone. Someone with no FG role gets a plain error. It has no
-  Applications & Emoji section (Wild does not track app or emoji
-  usage).
+  On / Joined On, the "Server Lookback" footer, and the Server
+  Ranks. Open to everyone. Someone with no FG role gets a plain
+  error. It has no Applications & Emoji section (Wild does not
+  track app or emoji usage).
 - `/fg main <name>` / `,main <name>` — switch your main FG role,
   the crew your stats count toward (anyone holding an FG role).
   The name must match an FG role exactly. A Yes/No confirmation
@@ -641,13 +640,18 @@ occupancy plays no role anywhere.
 - A renamed role gets its voice channel renamed on the next rotation
   (channels are matched by stored channel id, not by name). A voice
   channel deleted by hand is treated as missing and recreated if the
-  role is still top 7.
+  role is still top 7. A role deleted from Discord has its voice
+  channel removed on the next rotation too — its registration stays
+  until `/fg cleanup` unregisters it.
 - `/fg vc off` stops the weekly rotation and leaves existing voice
   channels in place.
 - The rotation runs on an hourly check: a guild rotates when 7 days
   have passed since its last rotation (or it never ran — setup
   rotates immediately). The timestamp is persisted, so a restart
-  never resets the schedule. Creates, deletes, and renames are logged
+  never resets the schedule. If a rotation can't finish a channel
+  (create, rename, or delete fails), the schedule does not advance —
+  the hourly check retries instead of waiting a full week. Creates,
+  deletes, and renames are logged
   to the alert channel.
 - The bot never deletes a channel it did not create for this feature
   — only ids in `fgVcChannels`, plus the setup cleanup above. If the

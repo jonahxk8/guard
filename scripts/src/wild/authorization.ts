@@ -1,4 +1,4 @@
-import { Guild, GuildMember } from "discord.js";
+import { Collection, Guild, GuildMember } from "discord.js";
 import { FgRoleAccess, GuildSettings } from "./config-store.js";
 
 /**
@@ -26,6 +26,45 @@ export async function fetchMemberFresh(
   } catch {
     return null;
   }
+}
+
+/**
+ * List every member of a guild over REST, 1000 per page.
+ *
+ * This is the only correct way to enumerate a guild's members here:
+ * `guild.members.fetch()` with no arguments does NOT use REST — it
+ * sends a gateway RequestGuildMembers and waits for member chunks,
+ * which Discord only dispatches when the bot subscribes to the Guild
+ * Members privileged intent. This bot does not request that intent, so
+ * the gateway fetch hangs until its 120-second timeout and fails —
+ * which is exactly how /fg members ended up reporting "Nobody holds
+ * the role" for a role people actually hold. The REST list endpoint
+ * needs no privileged intent, so it works with the intents the bot
+ * has. Returns null when a page fails: callers must treat null as
+ * "could not list members", never as "nobody holds the role".
+ */
+export async function listAllGuildMembers(
+  guild: Guild,
+): Promise<Collection<string, GuildMember> | null> {
+  // Defensive: a manager without list (older discord.js, a test
+  // double) cannot enumerate members at all.
+  if (typeof guild.members.list !== "function") return null;
+  const all = new Collection<string, GuildMember>();
+  let after: string | undefined;
+  for (;;) {
+    const page = await guild.members
+      .list({ limit: 1000, after })
+      .catch(() => null);
+    if (!page) return null;
+    let lastId: string | undefined;
+    for (const [id, member] of page) {
+      all.set(id, member);
+      lastId = id;
+    }
+    if (page.size < 1000) break;
+    after = lastId;
+  }
+  return all;
 }
 
 /**

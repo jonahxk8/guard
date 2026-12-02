@@ -103,6 +103,9 @@ function createInteraction(options: {
   // makes on a real slash interaction (no error reply).
   const defers: Array<{ ephemeral?: boolean }> = [];
   const deletes: number[] = [];
+  // /blacklist list defers first, then sends the list by editing the
+  // deferred reply.
+  const editReplies: Reply[] = [];
   const botMember = {
     permissions: {
       has: (permission: bigint) =>
@@ -180,13 +183,18 @@ function createInteraction(options: {
     },
     deferReply: async (deferOptions: { ephemeral?: boolean }) => {
       defers.push(deferOptions);
+      // Model the real interaction: after a defer, .deferred is true.
+      (interaction as unknown as { deferred: boolean }).deferred = true;
+    },
+    editReply: async (reply: Reply) => {
+      editReplies.push(reply);
     },
     deleteReply: async () => {
       deletes.push(1);
     },
   } as unknown as ChatInputCommandInteraction;
 
-  return { interaction, replies, defers, deletes };
+  return { interaction, replies, defers, deletes, editReplies };
 }
 
 test("/protect adds a role with an ephemeral plain-text reply", async () => {
@@ -472,7 +480,7 @@ test("/status shows protected, FG, whitelisted — and no command list", async (
       protectedRoleIds: [ROLE_ID],
       allowedUserIds: [USER_ID],
       fgRoles: {
-        "555555555555555555": {
+        [ROLE_ID]: {
           assignUserIds: [],
           assignRoleIds: [],
           shareUserIds: [],
@@ -515,6 +523,38 @@ test("/status shows protected, FG, whitelisted — and no command list", async (
 
 test("/status lists a protected role the bot cannot manage", async () => {
   const config = createStore(makeSettings({ protectedRoleIds: [ROLE_ID] }));
+  const interaction = createInteraction({
+    commandName: "status",
+    botAboveRole: false,
+    roleId: ROLE_ID,
+  });
+
+  await handleGuardCommand(interaction.interaction, config.store);
+
+  const embed = interaction.replies[0].embeds?.[0].toJSON();
+  const fields = Object.fromEntries(
+    (embed?.fields ?? []).map((field) => [field.name, field.value]),
+  );
+  assert.equal(fields["Bot"], "Needs setup");
+  assert.match(fields["Bot can't manage"] ?? "", /<@&333333333333333333>/);
+});
+
+test("/status lists an FG role the bot cannot manage, like a protected role", async () => {
+  // /status used to check only protected roles, so it could say
+  // "Ready" while an FG role sat above the bot — the same union
+  // startup checks.
+  const config = createStore(
+    makeSettings({
+      fgRoles: {
+        [ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
   const interaction = createInteraction({
     commandName: "status",
     botAboveRole: false,
@@ -607,7 +647,10 @@ test("/blacklist add, duplicate add, remove, and list round-trip", async () => {
     roleId: ROLE_ID,
   });
   await handleGuardCommand(list.interaction, config.store);
-  const listEmbed = list.replies[0].embeds?.[0].toJSON();
+  // The list defers first (the entry fetches are slow), so it arrives
+  // as an edit of the deferred reply.
+  assert.deepEqual(list.defers, [{ ephemeral: true }]);
+  const listEmbed = list.editReplies[0].embeds?.[0].toJSON();
   assert.equal(listEmbed?.title, "Blacklist");
   assert.equal(listEmbed?.fields?.length, 1);
   assert.equal(listEmbed?.fields?.[0].name, "1. Alex");
@@ -652,7 +695,8 @@ test("/blacklist list works for a whitelisted member without Manage Server", asy
 
   await handleGuardCommand(interaction.interaction, config.store);
 
-  const embed = interaction.replies[0].embeds?.[0].toJSON();
+  assert.deepEqual(interaction.defers, [{ ephemeral: true }]);
+  const embed = interaction.editReplies[0].embeds?.[0].toJSON();
   assert.equal(embed?.title, "Blacklist");
   assert.equal(embed?.fields?.length, 1);
   assert.equal(embed?.fields?.[0].name, "1. Alex");
@@ -741,28 +785,28 @@ function blacklistSettings(count: number): GuildSettings {
 
 async function listBlacklist(count: number) {
   const config = createStore(blacklistSettings(count));
-  const { interaction, replies } = createInteraction({
+  const { interaction, replies, editReplies } = createInteraction({
     commandName: "blacklist",
     subcommand: "list",
     roleId: ROLE_ID,
   });
   await handleGuardCommand(interaction, config.store);
-  return { replies };
+  return { replies, editReplies };
 }
 
 test("/blacklist list with an empty blacklist is one short embed, no buttons", async () => {
-  const { replies } = await listBlacklist(0);
-  assert.equal(replies.length, 1);
-  assert.equal(replies[0].ephemeral, true);
-  const embed = replies[0].embeds?.[0].toJSON();
+  const { editReplies } = await listBlacklist(0);
+  assert.equal(editReplies.length, 1);
+  assert.equal(editReplies[0].ephemeral, true);
+  const embed = editReplies[0].embeds?.[0].toJSON();
   assert.equal(embed?.title, "Blacklist");
   assert.match(embed?.description ?? "", /blacklist is empty/i);
   assert.equal(embed?.color, undefined);
 });
 
 test("/blacklist list with 1 entry is one page with one field", async () => {
-  const { replies } = await listBlacklist(1);
-  const embed = replies[0].embeds?.[0].toJSON();
+  const { editReplies } = await listBlacklist(1);
+  const embed = editReplies[0].embeds?.[0].toJSON();
   assert.equal(embed?.title, "Blacklist");
   assert.equal(embed?.fields?.length, 1);
   assert.equal(embed?.fields?.[0].name, "1. Alex");
@@ -771,14 +815,14 @@ test("/blacklist list with 1 entry is one page with one field", async () => {
 
 test("/blacklist list paginates at 10 per page: 10, 11, and 25 entries", async () => {
   const ten = await listBlacklist(10);
-  const tenEmbed = ten.replies[0].embeds?.[0].toJSON();
+  const tenEmbed = ten.editReplies[0].embeds?.[0].toJSON();
   assert.equal(tenEmbed?.title, "Blacklist");
   assert.equal(tenEmbed?.fields?.length, 10);
   assert.equal(tenEmbed?.fields?.[0].name, "1. Alex");
   assert.equal(tenEmbed?.fields?.[9].name, "10. Alex");
 
   const eleven = await listBlacklist(11);
-  const elevenEmbed = eleven.replies[0].embeds?.[0].toJSON();
+  const elevenEmbed = eleven.editReplies[0].embeds?.[0].toJSON();
   assert.equal(elevenEmbed?.title, "Blacklist (1/2)");
   assert.equal(elevenEmbed?.fields?.length, 10);
 
@@ -796,7 +840,7 @@ test("/blacklist list paginates at 10 per page: 10, 11, and 25 entries", async (
   assert.equal(page2.fields.length, 1);
 
   const twentyFive = await listBlacklist(25);
-  const twentyFiveEmbed = twentyFive.replies[0].embeds?.[0].toJSON();
+  const twentyFiveEmbed = twentyFive.editReplies[0].embeds?.[0].toJSON();
   assert.equal(twentyFiveEmbed?.title, "Blacklist (1/3)");
   assert.equal(twentyFiveEmbed?.fields?.length, 10);
   const lastPage = buildBlacklistListPage(

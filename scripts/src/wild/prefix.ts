@@ -83,7 +83,10 @@ const SLASH_COMMAND_NAME: Record<string, string> = {
 /** Error replies auto-delete after this long (best-effort). */
 export const ERROR_DELETE_DELAY_MS = 10_000;
 
-const SNOWFLAKE = /^\d{5,25}$/;
+// Discord snowflakes are 17-19 digits. A shorter number-like token
+// is a word, not an id — `,fg create Crew 12345` is a role named
+// "Crew 12345", not a role for member 12345 (which does not exist).
+const SNOWFLAKE = /^\d{17,25}$/;
 
 interface PrefixArgs {
   roles: Record<string, string>;
@@ -511,6 +514,15 @@ function parseFgPrefix(
  * seconds, best-effort, and other public replies after 90 seconds
  * unless flagged WILD_KEEP_REPLY (interactive messages with a live
  * collector).
+ *
+ * The fake also implements deferReply / editReply / followUp /
+ * deleteReply, so handlers that do slow work (a full member list,
+ * channel creation, posting a board, sending a share offer) behave on
+ * prefix exactly as on slash: the defer sends a short "Checking…"
+ * message immediately and editReply replaces it with the real result,
+ * so prefix users see something instantly instead of waiting in
+ * silence while the work runs. A follow-up after a defer deletes the
+ * interim first, so the user sees one message, not two.
  */
 function buildFakeInteraction(
   message: Message,
@@ -519,8 +531,43 @@ function buildFakeInteraction(
   member: GuildMember | null,
 ): ChatInputCommandInteraction {
   let lastSent: Message | null = null;
+  // Is lastSent the interim "Checking…" message from a defer, not
+  // yet replaced by an edit? A follow-up deletes it first so the
+  // user never sees the interim and the real reply side by side.
+  let interimPending = false;
+  // The pending auto-delete timer for lastSent, so an edit that
+  // marks the reply as keepable can cancel it.
+  let pendingDelete: ReturnType<typeof setTimeout> | null = null;
 
-  const reply = async (options: Record<string | symbol, unknown>) => {
+  const clearPendingDelete = (): void => {
+    if (pendingDelete !== null) {
+      clearTimeout(pendingDelete);
+      pendingDelete = null;
+    }
+  };
+
+  // Auto-delete delay for a sent message: errors 10 seconds, other
+  // public replies 90 seconds, interactive messages never. A delete
+  // that fails because the message is already gone is swallowed — it
+  // must never throw.
+  const scheduleDelete = (
+    sent: Message,
+    options: Record<string | symbol, unknown>,
+  ): void => {
+    const deleteMs = options[WILD_ERROR_REPLY]
+      ? ERROR_DELETE_DELAY_MS
+      : options[WILD_KEEP_REPLY]
+        ? null
+        : AUTO_DELETE_DELAY_MS;
+    if (deleteMs === null) return;
+    const timer = setTimeout(() => {
+      sent.delete().catch(() => undefined);
+    }, deleteMs);
+    timer.unref?.();
+    pendingDelete = timer;
+  };
+
+  const sendMessage = async (options: Record<string | symbol, unknown>) => {
     const channel = message.channel;
     if (!("send" in channel)) {
       throw new Error("Cannot send messages in this channel.");
@@ -532,25 +579,73 @@ function buildFakeInteraction(
       allowedMentions: options.allowedMentions as never,
     });
     lastSent = sent;
-    // Error replies auto-delete after 10 seconds so the channel does
-    // not fill with usage spam. Other public replies auto-delete after
-    // 90 seconds, unless the handler marked the reply as one to keep
-    // (interactive messages with a live collector: share offers, the
-    // /fg remove confirmation, paged help and blacklist lists). A
-    // delete that fails because the message is already gone is
-    // swallowed — it must never throw.
-    const deleteMs = options[WILD_ERROR_REPLY]
-      ? ERROR_DELETE_DELAY_MS
-      : options[WILD_KEEP_REPLY]
-        ? null
-        : AUTO_DELETE_DELAY_MS;
-    if (deleteMs !== null) {
-      const timer = setTimeout(() => {
-        sent.delete().catch(() => undefined);
-      }, deleteMs);
-      timer.unref?.();
-    }
+    scheduleDelete(sent, options);
     return sent;
+  };
+
+  const reply = async (options: Record<string | symbol, unknown>) => {
+    // The real interaction sets .replied on reply — the fake must
+    // too, or any code branching on it misbehaves on prefix.
+    fake.replied = true;
+    return sendMessage(options);
+  };
+
+  const deferReply = async (): Promise<void> => {
+    fake.deferred = true;
+    // The interim is never auto-deleted: a slow operation could take
+    // longer than the 90 seconds, and the edit would then throw
+    // editing a deleted message. The timer starts fresh on editReply
+    // instead, so the result is visible for its full lifetime.
+    await sendMessage({
+      embeds: [wildMessageEmbed("Checking…")],
+      [WILD_KEEP_REPLY]: true,
+    });
+    interimPending = true;
+  };
+
+  const editReply = async (options: Record<string | symbol, unknown>) => {
+    if (!lastSent) return sendMessage(options);
+    // The interim is only replaced once the edit succeeds: if the
+    // edit throws (a failed offer send that will be retried), the
+    // interim is still the pending message and a later follow-up
+    // must still delete it first.
+    const edited = await lastSent.edit({
+      content: options.content as string | undefined,
+      embeds: options.embeds as never,
+      components: options.components as never,
+      allowedMentions: options.allowedMentions as never,
+    });
+    interimPending = false;
+    // The timer starts fresh on the edited message: errors get 10
+    // seconds, other public replies 90, interactive messages (a
+    // live collector) never.
+    clearPendingDelete();
+    if (!options[WILD_KEEP_REPLY]) {
+      scheduleDelete(edited, options);
+    }
+    return edited;
+  };
+
+  const followUp = async (options: Record<string | symbol, unknown>) => {
+    // The interim "Checking…" message is replaced, not kept next to
+    // the real reply: delete it first, then send the follow-up.
+    if (interimPending && lastSent) {
+      clearPendingDelete();
+      interimPending = false;
+      const interim = lastSent;
+      lastSent = null;
+      await interim.delete().catch(() => undefined);
+    }
+    return sendMessage(options);
+  };
+
+  const deleteReply = async (): Promise<void> => {
+    if (!lastSent) return;
+    clearPendingDelete();
+    interimPending = false;
+    const sent = lastSent;
+    lastSent = null;
+    await sent.delete().catch(() => undefined);
   };
 
   // A raw id in ,whitelist may be a role id, not a user id. Check the
@@ -608,6 +703,10 @@ function buildFakeInteraction(
       getSubcommandGroup: () => args.subcommandGroup,
     },
     reply,
+    deferReply,
+    editReply,
+    followUp,
+    deleteReply,
     fetchReply: async () => lastSent,
     replied: false,
     deferred: false,

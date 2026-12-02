@@ -641,6 +641,83 @@ test("a top-7 VC with nobody in it is kept", async () => {
   assert.deepEqual(config.getSettings().fgVcChannels, { [roleId(0)]: empty.id });
 });
 
+test("a deleted FG role's VC is removed on rotation instead of surviving forever", async () => {
+  const { fgRoles, fgRoleOwners, fgRoleNames } = fgRolesFor(2);
+  // roleId(1) was deleted from Discord: it is still registered in
+  // settings and still has recent activity, so it still ranks in the
+  // top 7 — but the guild no longer has the role.
+  const { guild, makeChannel } = createMockGuild({
+    fgRoleNames: { [roleId(0)]: fgRoleNames[roleId(0)] },
+  });
+  const doomed = makeChannel({ name: "Crew 1", type: ChannelType.GuildVoice });
+  const config = createStore(
+    makeSettings({
+      fgRoles,
+      fgRoleOwners,
+      fgVcEnabled: true,
+      fgVcChannels: { [roleId(1)]: doomed.id },
+    }),
+  );
+  const activity = new ActivityStore(null);
+  seedMessages(activity, roleId(1), 5);
+  seedMessages(activity, roleId(0), 2);
+
+  const result = await rotateFgVcs(
+    guild as unknown as Parameters<typeof rotateFgVcs>[0],
+    config.store,
+    activity,
+    NOON_TODAY,
+  );
+
+  assert.equal(doomed.deleted, true);
+  assert.deepEqual(
+    result.deleted.map((entry) => entry.roleId),
+    [roleId(1)],
+  );
+  // The rotation handled it, so it is NOT skipped — and a clean
+  // rotation advances the schedule.
+  assert.deepEqual(result.skipped, []);
+  assert.equal(config.getSettings().fgVcLastRotationMs, NOON_TODAY);
+  assert.deepEqual(Object.keys(config.getSettings().fgVcChannels), [roleId(0)]);
+  // The registration itself stays: /fg cleanup owns stale FG roles.
+  assert.ok(config.getSettings().fgRoles[roleId(1)]);
+});
+
+test("a rotation with anything skipped does not advance the schedule", async () => {
+  const { fgRoles, fgRoleOwners, fgRoleNames } = fgRolesFor(1);
+  const { guild } = createMockGuild({ fgRoleNames });
+  const config = createStore(
+    makeSettings({
+      fgRoles,
+      fgRoleOwners,
+      fgVcEnabled: true,
+      fgVcLastRotationMs: NOON_TODAY - 8 * DAY_MS,
+    }),
+  );
+  const activity = new ActivityStore(null);
+  seedMessages(activity, roleId(0), 3);
+  // Creating the VC fails: Discord refuses.
+  (guild.channels as { create: unknown }).create = async () => {
+    throw new Error("Missing Permissions");
+  };
+
+  const result = await rotateFgVcs(
+    guild as unknown as Parameters<typeof rotateFgVcs>[0],
+    config.store,
+    activity,
+    NOON_TODAY,
+  );
+
+  assert.equal(result.skipped.length, 1);
+  // The old timestamp stands, so the hourly check retries instead
+  // of waiting a full week.
+  assert.equal(
+    config.getSettings().fgVcLastRotationMs,
+    NOON_TODAY - 8 * DAY_MS,
+  );
+  assert.equal(isFgVcRotationDue(config.getSettings(), NOON_TODAY), true);
+});
+
 test("a renamed role gets its VC renamed on rotation", async () => {
   const { fgRoles, fgRoleOwners, fgRoleNames } = fgRolesFor(1);
   const { guild, makeChannel, roles } = createMockGuild({ fgRoleNames });
@@ -1121,6 +1198,80 @@ test("/fg vc rotate replies with a summary of the changes", async () => {
   assert.match(text, /FG voice channels rotated/);
   assert.match(text, /Created: Crew 0/);
   assert.match(text, /Removed: Crew 1/);
+});
+
+test("/fg vc rotate with no activity says no FG role has activity", async () => {
+  const { fgRoles, fgRoleOwners, fgRoleNames } = fgRolesFor(1);
+  const { guild } = createMockGuild({ fgRoleNames });
+  const config = createStore(
+    makeSettings({ fgRoles, fgRoleOwners, fgVcEnabled: true }),
+  );
+  const activity = new ActivityStore(null);
+  const { interaction, edits } = createVcInteraction(guild, {
+    action: "rotate",
+  });
+
+  await handleFgCommand(interaction as never, config.store, activity);
+
+  assert.equal(edits.length, 1);
+  const text = replyTextOf(edits[0]);
+  assert.match(text, /FG voice channels rotated/);
+  assert.match(text, /no FG role has activity in the last 7 days/);
+  assert.doesNotMatch(text, /already match the top 7/);
+});
+
+test("/fg vc rotate with channels already matching says so instead of claiming no activity", async () => {
+  const { fgRoles, fgRoleOwners, fgRoleNames } = fgRolesFor(1);
+  const { guild, makeChannel } = createMockGuild({ fgRoleNames });
+  // The channel already matches the top 7, with the current
+  // overwrites — so the rotation changes nothing, even though the
+  // role has activity.
+  const channel = makeChannel({
+    name: "Crew 0",
+    type: ChannelType.GuildVoice,
+    overwrites: [
+      {
+        id: GUILD_ID,
+        allow: [PermissionFlagsBits.ViewChannel],
+        deny: [PermissionFlagsBits.Connect],
+      },
+      {
+        id: roleId(0),
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.Connect,
+          PermissionFlagsBits.Speak,
+        ],
+        deny: [],
+      },
+      {
+        id: ADMIN_ROLE_IDS[0],
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+        deny: [],
+      },
+    ],
+  });
+  const config = createStore(
+    makeSettings({
+      fgRoles,
+      fgRoleOwners,
+      fgVcEnabled: true,
+      fgVcChannels: { [roleId(0)]: channel.id },
+    }),
+  );
+  const activity = new ActivityStore(null);
+  seedMessages(activity, roleId(0), 3);
+  const { interaction, edits } = createVcInteraction(guild, {
+    action: "rotate",
+  });
+
+  await handleFgCommand(interaction as never, config.store, activity);
+
+  assert.equal(edits.length, 1);
+  const text = replyTextOf(edits[0]);
+  assert.match(text, /FG voice channels rotated/);
+  assert.match(text, /already match the top 7/);
+  assert.doesNotMatch(text, /no FG role has activity/);
 });
 
 test("/fg vc rotate reply mentions a managed channel whose visibility was fixed", async () => {

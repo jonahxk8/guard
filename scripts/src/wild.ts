@@ -43,6 +43,13 @@ async function main(): Promise<void> {
     throw new Error("DISCORD_BOT_TOKEN is not set. Add it in Railway Variables.");
   }
 
+  // One bad promise must never kill the bot: Node's default is to
+  // crash the process on an unhandled rejection, which would take
+  // every guild down for one failed reply. Log it and keep going.
+  process.on("unhandledRejection", (reason: unknown) => {
+    console.error("[wild] unhandled rejection:", describeDiscordError(reason));
+  });
+
   const store = new ConfigStore();
   await store.load();
 
@@ -81,6 +88,13 @@ async function main(): Promise<void> {
   });
 
   client.once(Events.ClientReady, async (readyClient) => {
+    // A registration failure must NOT leave the bot half-alive: the
+    // old code returned here, so the activity heartbeat, VC rotation
+    // timer, board refresh timer, missed-grant sweep, and hierarchy
+    // check never started — while the bot stayed logged in and kept
+    // answering commands. Log it and keep starting: prefix commands
+    // still work, and slash commands register on the next restart.
+    let slashRegistered = false;
     try {
       // Full bulk overwrite of the global slash commands: this both
       // registers the current commands AND removes stale ones Discord
@@ -97,9 +111,10 @@ async function main(): Promise<void> {
         blacklistCommand.toJSON(),
         helpCommand.toJSON(),
       ]);
+      slashRegistered = true;
     } catch (error) {
       log(`Could not register slash commands: ${describeDiscordError(error)}`);
-      return;
+      log("Slash commands are not registered — prefix (,) commands still work, and the bot keeps running. Fix the registration and restart.");
     }
 
     const requiredPermissions =
@@ -116,7 +131,9 @@ async function main(): Promise<void> {
 
     log(`Connected as ${readyClient.user.tag}.`);
     log(`Invite the bot to a server: ${installUrl.toString()}`);
-    log("Global /protect, /whitelist, /status, /setup, /fg, /blacklist, and /help commands are registered.");
+    if (slashRegistered) {
+      log("Global /protect, /whitelist, /status, /setup, /fg, /blacklist, and /help commands are registered.");
+    }
     log("Prefix commands also work: ,guard ,whitelist ,status ,logchannel ,fg ,blacklist ,help");
 
     // FG activity tracking starts automatically, no setup: chat

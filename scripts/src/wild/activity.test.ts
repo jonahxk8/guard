@@ -319,6 +319,8 @@ test("formatHoursCompact is minimalist: at most 1 decimal, '.0' trimmed, 'h' uni
   assert.equal(formatHoursCompact(5_400), "1.5h");
   assert.equal(formatHoursCompact(1_800), "0.5h");
   assert.equal(formatHoursCompact(3_600), "1h");
+  // Floor, never round up: 59m59s is "0.9h", not "1h".
+  assert.equal(formatHoursCompact(3_599), "0.9h");
 });
 
 test("formatMessageCount uses commas and correct singular/plural", () => {

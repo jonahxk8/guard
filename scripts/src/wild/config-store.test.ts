@@ -108,6 +108,59 @@ test("treats saved settings without enforcement state as active", async () => {
   }
 });
 
+test("one bad guild's settings never brick the whole bot", async () => {
+  const directory = await mkdtemp(
+    path.join(os.tmpdir(), "wild-config-bad-guild-test-"),
+  );
+  const configPath = path.join(directory, "wild-config.json");
+  const previousConfigPath = process.env.WILD_CONFIG_PATH;
+  process.env.WILD_CONFIG_PATH = configPath;
+
+  try {
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        guilds: {
+          // Good guild: loads.
+          [GUILD_ID]: {
+            protectedRoleIds: ["333333333333333333"],
+            allowedUserIds: [],
+          },
+          // Bad guild: malformed protectedRoleIds (not snowflakes).
+          // A guild without the two lists at all also loads, as empty.
+          "222222222222222222": {
+            protectedRoleIds: ["not-a-snowflake"],
+            allowedUserIds: [],
+          },
+          "333333333333333333": {
+            logChannelId: null,
+          },
+        },
+      }),
+    );
+
+    const store = new ConfigStore();
+    await store.load();
+    assert.deepEqual(store.get(GUILD_ID).protectedRoleIds, [
+      "333333333333333333",
+    ]);
+    // The bad guild starts empty, not crashed.
+    assert.deepEqual(store.get("222222222222222222").protectedRoleIds, []);
+    assert.deepEqual(store.get("222222222222222222").allowedUserIds, []);
+    // Missing lists default to empty instead of throwing.
+    assert.deepEqual(store.get("333333333333333333").protectedRoleIds, []);
+    assert.deepEqual(store.get("333333333333333333").allowedUserIds, []);
+  } finally {
+    if (previousConfigPath === undefined) {
+      delete process.env.WILD_CONFIG_PATH;
+    } else {
+      process.env.WILD_CONFIG_PATH = previousConfigPath;
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("persists FG base, sharers, and owner settings", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "wild-config-fg-test-"));
   const configPath = path.join(directory, "wild-config.json");

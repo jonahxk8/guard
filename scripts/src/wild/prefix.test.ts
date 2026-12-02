@@ -71,6 +71,29 @@ function sentTextOf(sent: SentMessage): string {
   return embed?.description ?? sent.content ?? "";
 }
 
+/**
+ * The visible form of a sent prefix message: its last edit, if it was
+ * edited. Deferred commands (members, share, board, vc) arrive as an
+ * edit of the interim "Checking…" message, so the real content lives
+ * in the edit, not on the message itself.
+ */
+function visibleMessage(sent: SentMessage): SentMessage {
+  const edits = (sent as unknown as { edits?: Array<Record<string, unknown>> }).edits ?? [];
+  if (edits.length === 0) return sent;
+  const last = edits[edits.length - 1];
+  return {
+    ...sent,
+    content: (last.content as string | undefined) ?? sent.content,
+    embeds: (last.embeds as SentMessage["embeds"]) ?? sent.embeds,
+    components: (last.components as SentMessage["components"]) ?? sent.components,
+  };
+}
+
+/** Sent prefix messages that are still visible (not deleted). */
+function visibleSent(sent: SentMessage[]): SentMessage[] {
+  return sent.filter((message) => !message.deleted);
+}
+
 function makeButton(customId: string, userId: string) {
   const button = {
     customId,
@@ -278,6 +301,28 @@ function createMessage(options: {
               if (arg === undefined) return new Map(members);
               return getMember(typeof arg === "string" ? arg : (arg.user ?? ""));
             },
+            // REST list (used by /fg members via listAllGuildMembers):
+            // the server's real roster, not just cached members.
+            list: async (opts: { after?: string; limit?: number } = {}) => {
+              const limit = opts.limit ?? 1000;
+              const allIds = [
+                ...new Set([
+                  ...Object.keys(options.memberRoleIds ?? {}),
+                  USER_ID,
+                  OTHER_ID,
+                  OWNER_ID,
+                ]),
+              ].sort((a, b) =>
+                BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0,
+              );
+              const start =
+                opts.after === undefined
+                  ? 0
+                  : allIds.findIndex((id) => BigInt(id) > BigInt(opts.after!));
+              const pageIds =
+                start === -1 ? [] : allIds.slice(start, start + limit);
+              return new Map(pageIds.map((id) => [id, getMember(id)]));
+            },
             fetchMe: async () => botMember,
           },
           roles: {
@@ -438,6 +483,11 @@ test("parsePrefixMessage parses mentions, raw ids, and fg color args", () => {
   const createRawId = parsePrefixMessage(",fg create Sam FG 333333333333333333");
   assert.equal(createRawId && "args" in createRawId && createRawId.args.strings.name, "Sam FG");
   assert.equal(createRawId && "args" in createRawId && createRawId.args.users.member, "333333333333333333");
+  // A short number at the end of a name is part of the name, not a
+  // member id: real Discord ids are 17-19 digits, "12345" is not one.
+  const createNumberedName = parsePrefixMessage(",fg create Crew 12345");
+  assert.equal(createNumberedName && "args" in createNumberedName && createNumberedName.args.strings.name, "Crew 12345");
+  assert.equal(createNumberedName && "args" in createNumberedName && createNumberedName.args.users.member, undefined);
   const createEmpty = parsePrefixMessage(",fg create");
   assert.ok(createEmpty && "error" in createEmpty);
   const createOldSyntax = parsePrefixMessage(",fg create My Role #ff0000");
@@ -531,7 +581,9 @@ test(",guard by a non-whitelisted admin is silently ignored", async () => {
   assert.equal(await handlePrefixMessage(created.message, config.store), true);
 
   assert.deepEqual(config.getSettings().protectedRoleIds, []);
-  assert.deepEqual(created.sent, []);
+  // The silent ignore defers (a "Checking…" message) and deletes it
+  // again right away, so nothing is left visible — not even an error.
+  assert.deepEqual(visibleSent(created.sent), []);
   assert.equal(created.commandDeleted, true);
 });
 
@@ -704,12 +756,15 @@ test(",fg rename and ,fg share route to the shared FG handler", async () => {
     roles: [{ id: FG_ROLE_ID }],
   });
   await handlePrefixMessage(share.message, config.store);
-  assert.equal(share.sent[0].content, `<@${OTHER_ID}>`);
+  // The offer arrives as an edit of the interim "Checking…" message
+  // from the defer, so read its visible form.
+  const offer = visibleMessage(share.sent[0]);
+  assert.equal(offer.content, `<@${OTHER_ID}>`);
   assert.equal(
-    sentTextOf(share.sent[0]),
+    sentTextOf(offer),
     `<@&${FG_ROLE_ID}>\nWould you like to accept Alex's FG role?`,
   );
-  assert.deepEqual(offerButtons(share.sent[0]), [
+  assert.deepEqual(offerButtons(offer), [
     { customId: "fg-share:approve", label: "Approve", style: 3 },
     { customId: "fg-share:decline", label: "Decline", style: 4 },
   ]);
@@ -775,14 +830,16 @@ test(",fg share end-to-end: offer, Approve accept, role added, owner DM only for
 
   // The offer went out: content pings the target, the embed holds the
   // role mention and the question naming the owner, Approve/Decline
-  // buttons.
+  // buttons. It arrives as an edit of the interim "Checking…" message
+  // from the defer, so read its visible form.
   assert.equal(share.sent.length, 1);
-  assert.equal(share.sent[0].content, `<@${OTHER_ID}>`);
+  const offer = visibleMessage(share.sent[0]);
+  assert.equal(offer.content, `<@${OTHER_ID}>`);
   assert.equal(
-    sentTextOf(share.sent[0]),
+    sentTextOf(offer),
     `<@&${FG_ROLE_ID}>\nWould you like to accept Alex's FG role?`,
   );
-  assert.deepEqual(offerButtons(share.sent[0]), [
+  assert.deepEqual(offerButtons(offer), [
     { customId: "fg-share:approve", label: "Approve", style: 3 },
     { customId: "fg-share:decline", label: "Decline", style: 4 },
   ]);
@@ -837,10 +894,12 @@ test(",fg share by an authed non-owner DMs the FG owner on accept", async () => 
   assert.equal(share.collectors.length, 1);
   // The offer question names the FG role's owner (Alex), not the
   // sharer (Sam) — as in Greed's screenshot, where isabell shares
-  // ss0bs's role and the question names ss0bs.
-  assert.equal(share.sent[0].content, `<@${TARGET_ID}>`);
+  // ss0bs's role and the question names ss0bs. It arrives as an edit
+  // of the interim "Checking…" message, so read its visible form.
+  const offer = visibleMessage(share.sent[0]);
+  assert.equal(offer.content, `<@${TARGET_ID}>`);
   assert.equal(
-    sentTextOf(share.sent[0]),
+    sentTextOf(offer),
     `<@&${FG_ROLE_ID}>\nWould you like to accept Alex's FG role?`,
   );
 
@@ -1052,13 +1111,97 @@ test(",fg members lists the members of the caller's FG role", async () => {
     memberRoleIds: { [USER_ID]: [FG_ROLE_ID] },
   });
   assert.equal(await handlePrefixMessage(message, config.store), true);
-  const embed = sent[0].embeds?.[0]?.toJSON() as {
+  // The list arrives as an edit of the interim "Checking…" message
+  // from the defer, so read its visible form.
+  const embed = visibleMessage(sent[0]).embeds?.[0]?.toJSON() as {
     title?: string;
     description?: string;
   };
   assert.match(embed.title ?? "", /Members of/);
   // Only the owner holds it here, so the one-line form is used.
   assert.match(embed.description ?? "", /Only Alex holds Role\./);
+});
+
+test(",fg members answers instantly with a Checking message, then edits it with the list", async () => {
+  // Regression test for the prefix lag: the old fake had no defer, so
+  // ,fg members sat silent while the full-server list ran. The defer
+  // must send the interim message before the list finishes, not after.
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: USER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const created = createMessage({
+    content: ",fg members",
+    roles: [{ id: FG_ROLE_ID }],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID] },
+  });
+  const guild = created.message.guild as unknown as {
+    members: {
+      list: (opts?: { after?: string; limit?: number }) => Promise<unknown>;
+    };
+  };
+  const listImpl = guild.members.list;
+  let listResolved = false;
+  guild.members.list = (async (opts?: { after?: string; limit?: number }) => {
+    const result = await listImpl(opts);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    listResolved = true;
+    return result;
+  }) as typeof listImpl;
+
+  const done = handlePrefixMessage(created.message, config.store);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  // The interim is already on screen while the list is still running.
+  assert.equal(listResolved, false);
+  assert.equal(created.sent.length, 1);
+  assert.equal(sentTextOf(created.sent[0]), "Checking…");
+  await done;
+  assert.equal(listResolved, true);
+  // The list edited the interim in place — one message, not two.
+  assert.equal(created.sent.length, 1);
+  assert.match(sentTextOf(visibleMessage(created.sent[0])), /Only Alex holds Role\./);
+});
+
+test(",fg members error after the defer deletes the interim and sends the error", async () => {
+  // A follow-up after a defer replaces the interim instead of leaving
+  // it next to the real reply: the user sees one message, the error.
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: USER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const created = createMessage({
+    content: ",fg members",
+    roles: [{ id: FG_ROLE_ID }],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID] },
+  });
+  const guild = created.message.guild as unknown as {
+    members: { list: unknown };
+  };
+  (guild.members as { list: unknown }).list = (async () => {
+    throw new Error("REST list failed");
+  }) as unknown as typeof guild.members.list;
+  assert.equal(await handlePrefixMessage(created.message, config.store), true);
+  assert.equal(created.sent.length, 2);
+  assert.equal(created.sent[0].deleted, true);
+  assert.match(sentTextOf(created.sent[1]), /couldn't list the server's members/i);
 });
 
 test(",fg create gives the new FG role to the named member", async () => {
@@ -1080,7 +1223,7 @@ test(",fg create gives the new FG role to the named member", async () => {
     restoreFetch();
   }
 
-  assert.match(sentTextOf(sent[0]), /Created FG role Sam FG for Sam/i);
+  assert.match(sentTextOf(visibleMessage(sent[0])), /Created FG role Sam FG for Sam/i);
   assert.equal(
     config.getSettings().fgRoleOwners["100000000000000001"],
     OTHER_ID,
@@ -1196,7 +1339,9 @@ test(",blacklist add/remove/list parse and route to the same handlers", async ()
     roles: [{ id: ROLE_ID }],
   });
   await handlePrefixMessage(list.message, config.store);
-  const listEmbed = list.sent[0].embeds?.[0].toJSON();
+  // ,blacklist list defers first, so the list arrives as an edit of
+  // the "Checking…" interim — read the visible (edited) message.
+  const listEmbed = visibleMessage(list.sent[0]).embeds?.[0].toJSON();
   const listFields = (listEmbed?.fields ?? []) as {
     name: string;
     value: string;
@@ -1302,9 +1447,11 @@ test(",fg create creates an FG role for a named member through the prefix", asyn
 
   const settings = config.getSettings();
   assert.deepEqual(settings.fgRoleOwners, { "100000000000000001": OTHER_ID });
-  assert.match(sentTextOf(sent[0]), /Created FG role Sam FG for Sam/i);
-  assert.match(sentTextOf(sent[0]), /matches their profile picture/i);
-  assert.doesNotMatch(sentTextOf(sent[0]), /\[object Object\]/);
+  // The create path defers first, so the reply arrives as an edit of
+  // the "Checking…" interim — read the visible (edited) message.
+  assert.match(sentTextOf(visibleMessage(sent[0])), /Created FG role Sam FG for Sam/i);
+  assert.match(sentTextOf(visibleMessage(sent[0])), /matches their profile picture/i);
+  assert.doesNotMatch(sentTextOf(visibleMessage(sent[0])), /\[object Object\]/);
 });
 
 test(",fg create by a non-whitelisted member is silently ignored", async () => {
@@ -1318,9 +1465,11 @@ test(",fg create by a non-whitelisted member is silently ignored", async () => {
   await handlePrefixMessage(created.message, config.store);
 
   assert.deepEqual(config.getSettings().fgRoleOwners, {});
-  // No reply at all — not even an error embed. The user's command
-  // message is still deleted, as with every other prefix command.
-  assert.deepEqual(created.sent, []);
+  // No reply at all — not even an error embed. The silent ignore
+  // defers (a "Checking…" message) and deletes it again right away,
+  // so nothing is left visible. The user's command message is still
+  // deleted, as with every other prefix command.
+  assert.deepEqual(visibleSent(created.sent), []);
   assert.equal(created.commandDeleted, true);
 });
 
@@ -1842,7 +1991,9 @@ test(",fg vc off disables the rotation from the prefix form", async () => {
   });
   assert.equal(await handlePrefixMessage(message, config.store), true);
   assert.equal(config.getSettings().fgVcEnabled, false);
-  assert.match(sentTextOf(sent[0]), /rotation is off/i);
+  // The reply arrives as an edit of the interim "Checking…" message
+  // from the defer, so read its visible form.
+  assert.match(sentTextOf(visibleMessage(sent[0])), /rotation is off/i);
 });
 
 test(",fg auth add refuses to authorise an FG owner for someone else's role", async () => {

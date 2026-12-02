@@ -422,8 +422,8 @@ test("personas see exactly the FG commands they can use", () => {
     return fields;
   };
   // Server owner: everything except rename/icon/remove/drop (needs to
-  // hold a role). Holders is visible: owners can share. Everyone also
-  // sees the activity commands (top, me).
+  // hold a role) — and except /fg kick, which the owner cannot run
+  // (the kick handler excludes owner/admin, so help hides it).
   assert.deepEqual(seen(OWNER), [
     "`/fg base @role`",
     "`/fg color <color> [second_color]`",
@@ -433,7 +433,6 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg list`",
     "`/fg cleanup`",
     "`/fg share @member`",
-    "`/fg kick @member`",
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
@@ -448,7 +447,7 @@ test("personas see exactly the FG commands they can use", () => {
   ]);
   // Staff admin (not whitelisted, owns no FG role): like the owner for
   // FG — creation, sharing, and auth included — except rename/icon/remove
-  // (needs to own a role).
+  // (needs to own a role) and /fg kick (same exclusion as the owner).
   assert.deepEqual(seen(ADMIN), [
     "`/fg base @role`",
     "`/fg color <color> [second_color]`",
@@ -458,7 +457,6 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg list`",
     "`/fg cleanup`",
     "`/fg share @member`",
-    "`/fg kick @member`",
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",

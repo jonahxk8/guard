@@ -528,6 +528,33 @@ test("refreshFgBoards re-posts a message deleted by hand and stores the new id",
   assert.notEqual(config.getSettings().fgBoardMessageId, oldMessageId);
 });
 
+test("refreshFgBoards keeps the stored message when the edit fails transiently", async () => {
+  // A transient edit failure (not 10008 Unknown Message) must NOT
+  // re-post: re-posting on it would orphan the old board and post a
+  // duplicate on every 30-second refresh. The stored id is kept and
+  // the next refresh retries the edit.
+  const { channel, posted } = makePostableChannel(CHANNEL_ID, "leaderboards");
+  const config = createStore(makeSettings());
+  const guild = makeGuild([channel as unknown as Record<string, unknown>]);
+  const activity = new ActivityStore(null);
+  await setupFgBoards(guild, config.store, activity, CHANNEL_ID, "weekly", NOON_TODAY);
+  const oldMessageId = posted[0].id;
+  const editImpl = posted[0].edit;
+  posted[0].edit = (async () => {
+    throw new Error("Service Unavailable");
+  }) as unknown as typeof editImpl;
+  const { errors, restore } = captureConsoleError();
+  try {
+    await refreshFgBoards(makeClient([guild]), config.store, activity, NOON_TODAY);
+  } finally {
+    restore();
+  }
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0][1] ?? ""), /will retry next refresh/);
+  assert.equal(posted.length, 1);
+  assert.equal(config.getSettings().fgBoardMessageId, oldMessageId);
+});
+
 test("refreshFgBoards with the channel gone logs a warning and keeps the config", async () => {
   const { channel } = makePostableChannel(CHANNEL_ID, "leaderboards");
   const config = createStore(

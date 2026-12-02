@@ -714,6 +714,8 @@ test("removes watched roles assigned by an unapproved actor", async () => {
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
   const embed = getLoggedEmbed(setup);
   assert.equal(embed.title, "Unauthorized role assignment");
+  // The removal happened, so the description says so.
+  assert.match(embed.description ?? "", /Bot removed watched role/);
   // Plain text only: no emoji anywhere in the log embed.
   assert.doesNotMatch(
     JSON.stringify(embed),
@@ -780,6 +782,10 @@ test("reports when Wild lacks Manage Roles permission", async () => {
     embed.fields?.find((field) => field.name === "Action needed")?.value ?? "",
     /cannot manage one or more watched roles/i,
   );
+  // The description must not claim a removal that didn't happen: the
+  // role is still on the member when action is needed.
+  assert.doesNotMatch(embed.description ?? "", /Bot removed watched role/);
+  assert.match(embed.description ?? "", /still on <@/);
 });
 
 test("reports when a watched role is above Wild in the role hierarchy", async () => {
@@ -797,6 +803,10 @@ test("reports when a watched role is above Wild in the role hierarchy", async ()
     embed.fields?.find((field) => field.name === "Action needed")?.value ?? "",
     /cannot manage one or more watched roles/i,
   );
+  // Same as the no-permission case: no removal happened, so the
+  // description must say the role is still on the member.
+  assert.doesNotMatch(embed.description ?? "", /Bot removed watched role/);
+  assert.match(embed.description ?? "", /still on <@/);
 });
 
 test("keeps watched roles assigned by the server owner", async () => {

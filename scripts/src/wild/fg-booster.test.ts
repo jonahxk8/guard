@@ -374,6 +374,34 @@ function createGuild(options: {
         if (arg === undefined) return new Map(members);
         return getMember(typeof arg === "string" ? arg : (arg.user ?? ""));
       },
+      // REST list (used by /fg members via listAllGuildMembers):
+      // returns the server's real roster — every id the test gave
+      // roles to, plus the standard ids — NOT just the members
+      // already fetched into the cache above. Paginated by
+      // `after`/`limit`, like Discord's list endpoint, in numeric
+      // id order.
+      list: async (opts: { after?: string; limit?: number } = {}) => {
+        const limit = opts.limit ?? 1000;
+        const allIds = [
+          ...new Set([
+            ...Object.keys(options.memberRoleIds ?? {}),
+            MEMBER_ID,
+            OTHER_ID,
+            OWNER_ID,
+          ]),
+        ]
+          .filter((id) => !(options.missingMemberIds ?? []).includes(id))
+          .sort((a, b) =>
+            BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0,
+          );
+        const start =
+          opts.after === undefined
+            ? 0
+            : allIds.findIndex((id) => BigInt(id) > BigInt(opts.after!));
+        const pageIds =
+          start === -1 ? [] : allIds.slice(start, start + limit);
+        return new Map(pageIds.map((id) => [id, getMember(id)]));
+      },
       fetchMe: async () => botMember,
     },
     channels: {
@@ -494,6 +522,9 @@ function createInteraction(options: {
     },
     deferReply: async (deferOptions: { ephemeral?: boolean }) => {
       defers.push(deferOptions);
+      // Model the real interaction: after a defer, .deferred is true,
+      // and saveSettings answers by editing the deferred reply.
+      (interaction as unknown as { deferred: boolean }).deferred = true;
     },
     editReply: async (reply: Reply) => {
       editReplies.push(reply);
@@ -769,7 +800,7 @@ test("/fg color dominant recolors with the avatar's dominant color", async () =>
   const { guild } = createGuild({
     roles: [makeRole(BASE_ROLE_ID, "FG Base", 10), fgRole],
   });
-  const { interaction, replies } = createInteraction({
+  const { interaction, replies, editReplies, defers } = createInteraction({
     action: "color",
     strings: { color: "dominant" },
   });
@@ -782,7 +813,11 @@ test("/fg color dominant recolors with the avatar's dominant color", async () =>
 
   assert.equal(fgRole.edits.length, 1);
   assert.deepEqual(fgRole.edits[0].colors, { primaryColor: "#0080ff" });
-  assert.match(replyTextOf(replies[0]), /matches your profile picture/i);
+  // The dominant-color path defers first (the avatar fetch is slow),
+  // so the reply arrives as an edit of the deferred reply.
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  assert.deepEqual(replies, []);
+  assert.match(replyTextOf(editReplies[0]), /matches your profile picture/i);
 });
 
 test("/fg color dominant falls back to the default color when the avatar can't be read", async () => {
@@ -791,7 +826,7 @@ test("/fg color dominant falls back to the default color when the avatar can't b
   const { guild } = createGuild({
     roles: [makeRole(BASE_ROLE_ID, "FG Base", 10), fgRole],
   });
-  const { interaction, replies } = createInteraction({
+  const { interaction, replies, editReplies, defers } = createInteraction({
     action: "color",
     strings: { color: "dominant" },
   });
@@ -804,7 +839,11 @@ test("/fg color dominant falls back to the default color when the avatar can't b
 
   assert.equal(fgRole.edits.length, 1);
   assert.deepEqual(fgRole.edits[0].colors, { primaryColor: "#5865f2" });
-  assert.match(replyTextOf(replies[0]), /couldn't read your profile picture/i);
+  // The dominant-color path defers first (the avatar fetch is slow),
+  // so the reply arrives as an edit of the deferred reply.
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  assert.deepEqual(replies, []);
+  assert.match(replyTextOf(editReplies[0]), /couldn't read your profile picture/i);
 });
 
 test("/fg color rejects three colors", async () => {
@@ -901,7 +940,7 @@ test("/fg create creates an FG role for a named member (whitelisted caller)", as
     ],
     memberRoleIds: { [MEMBER_ID]: [], [OTHER_ID]: [] },
   });
-  const { interaction, replies } = createInteraction({
+  const { interaction, replies, editReplies, defers } = createInteraction({
     action: "create",
     memberId: OTHER_ID,
     strings: { name: "Sam FG" },
@@ -923,8 +962,12 @@ test("/fg create creates an FG role for a named member (whitelisted caller)", as
   const createdRoleId = Object.keys(settings.fgRoleOwners)[0];
   assert.equal(settings.fgRoleOwners[createdRoleId], OTHER_ID);
   assert.ok(settings.protectedRoleIds.includes(createdRoleId));
-  assert.match(replyTextOf(replies[0]), /Created FG role Sam FG for Sam/i);
-  assert.doesNotMatch(replyTextOf(replies[0]), /\[object Object\]/);
+  assert.match(replyTextOf(editReplies[0]), /Created FG role Sam FG for Sam/i);
+  assert.doesNotMatch(replyTextOf(editReplies[0]), /\[object Object\]/);
+  // The create path defers first (the avatar fetch is slow), so the
+  // reply arrives as an edit of the deferred reply.
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  assert.deepEqual(replies, []);
   // The new role is actually given to Sam, not just created.
   assert.deepEqual(addedByMember.get(OTHER_ID), [createdRoleId]);
   assert.equal(
@@ -945,7 +988,7 @@ test("/fg create for yourself works when whitelisted", async () => {
   const { guild, createdRoles, addedByMember, getMember } = createGuild({
     roles: [makeRole(BASE_ROLE_ID, "FG Base", 10)],
   });
-  const { interaction, replies } = createInteraction({
+  const { interaction, editReplies } = createInteraction({
     action: "create",
     strings: { name: "My FG" },
   });
@@ -967,8 +1010,8 @@ test("/fg create for yourself works when whitelisted", async () => {
     (getMember(MEMBER_ID)!.roles as { cache: { has: (id: string) => boolean } }).cache.has(createdRoleId),
     true,
   );
-  assert.match(replyTextOf(replies[0]), /My FG is your FG role now/i);
-  assert.match(replyTextOf(replies[0]), /matches their profile picture/i);
+  assert.match(replyTextOf(editReplies[0]), /My FG is your FG role now/i);
+  assert.match(replyTextOf(editReplies[0]), /matches their profile picture/i);
 });
 
 test("/fg create by the server owner works without being whitelisted", async () => {
@@ -976,7 +1019,7 @@ test("/fg create by the server owner works without being whitelisted", async () 
   const { guild, createdRoles } = createGuild({
     roles: [makeRole(BASE_ROLE_ID, "FG Base", 10)],
   });
-  const { interaction, replies } = createInteraction({
+  const { interaction, editReplies } = createInteraction({
     action: "create",
     userId: OWNER_ID,
     strings: { name: "Owner FG" },
@@ -993,7 +1036,7 @@ test("/fg create by the server owner works without being whitelisted", async () 
   assert.deepEqual(createdRoles[0].colors, { primaryColor: "#0000ff" });
   const createdRoleId = Object.keys(config.getSettings().fgRoleOwners)[0];
   assert.equal(config.getSettings().fgRoleOwners[createdRoleId], OWNER_ID);
-  assert.match(replyTextOf(replies[0]), /Owner FG is your FG role now/i);
+  assert.match(replyTextOf(editReplies[0]), /Owner FG is your FG role now/i);
 });
 
 test("/fg create by a member with a whitelisted role works", async () => {
@@ -1031,7 +1074,7 @@ test("/fg create uses the default color when the avatar can't be read", async ()
   const { guild, createdRoles } = createGuild({
     roles: [makeRole(BASE_ROLE_ID, "FG Base", 10)],
   });
-  const { interaction, replies } = createInteraction({
+  const { interaction, editReplies } = createInteraction({
     action: "create",
     strings: { name: "My FG" },
   });
@@ -1045,8 +1088,8 @@ test("/fg create uses the default color when the avatar can't be read", async ()
 
   assert.equal(createdRoles.length, 1);
   assert.deepEqual(createdRoles[0].colors, { primaryColor: "#5865f2" });
-  assert.match(replyTextOf(replies[0]), /couldn't read their profile picture/i);
-  assert.match(replyTextOf(replies[0]), /My FG is your FG role now/i);
+  assert.match(replyTextOf(editReplies[0]), /couldn't read their profile picture/i);
+  assert.match(replyTextOf(editReplies[0]), /My FG is your FG role now/i);
 });
 
 test("/fg create by a non-whitelisted member is silently ignored", async () => {
@@ -1138,7 +1181,7 @@ test("/fg create deletes the role and says so when giving it to the target fails
       memberRoleIds: { [MEMBER_ID]: [], [OTHER_ID]: [] },
       failRoleAddMemberIds: [OTHER_ID],
     });
-  const { interaction, replies } = createInteraction({
+  const { interaction, replies, editReplies } = createInteraction({
     action: "create",
     memberId: OTHER_ID,
     strings: { name: "Sam FG" },
@@ -1158,9 +1201,11 @@ test("/fg create deletes the role and says so when giving it to the target fails
   assert.deepEqual(config.getSettings().fgRoleOwners, {});
   assert.deepEqual(config.getSettings().protectedRoleIds, []);
   assert.deepEqual(addedByMember.get(OTHER_ID), []);
-  assert.match(replyTextOf(replies[0]), /couldn't give the FG role to Sam/i);
-  assert.match(replyTextOf(replies[0]), /bot's role is above the FG base role/i);
-  assert.match(replyTextOf(replies[0]), /Manage Roles/i);
+  // The failure reply comes after the defer, so it is an edit.
+  assert.deepEqual(replies, []);
+  assert.match(replyTextOf(editReplies[0]), /couldn't give the FG role to Sam/i);
+  assert.match(replyTextOf(editReplies[0]), /bot's role is above the FG base role/i);
+  assert.match(replyTextOf(editReplies[0]), /Manage Roles/i);
 });
 
 test("/fg add registers an existing role for a named member and gives it to them", async () => {
@@ -2309,11 +2354,15 @@ test("/fg list shows FG roles with owners in a colorless embed", async () => {
     makeSettings({ fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID } }),
   );
   const { guild } = createGuild({ roles: [makeRole(FG_ROLE_ID, "My FG", 9)] });
-  const { interaction, replies } = createInteraction({ action: "list" });
+  const { interaction, replies, editReplies, defers } = createInteraction({ action: "list" });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
-  const embed = replies[0].embeds?.[0].toJSON();
+  // The list defers first (up to 25 owner fetches), so it arrives
+  // as an edit of the deferred reply.
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  assert.deepEqual(replies, []);
+  const embed = editReplies[0].embeds?.[0].toJSON();
   assert.equal(embed?.color, undefined); // No color set: the embed blends in.
   assert.equal(embed?.footer, undefined);
   assert.equal(embed?.timestamp, undefined);
@@ -2351,13 +2400,16 @@ test("/fg cleanup removes FG roles whose owner left", async () => {
     roles: [fgRole],
     missingMemberIds: [OTHER_ID],
   });
-  const { interaction, replies } = createInteraction({ action: "cleanup" });
+  const { interaction, defers, editReplies } = createInteraction({ action: "cleanup" });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
   assert.equal(fgRole.deleted, true);
   assert.deepEqual(config.getSettings().fgRoleOwners, {});
-  assert.match(replyTextOf(replies[0]), /Cleaned up 1 FG role/i);
+  // Cleanup defers first (the owner fetches are slow), so the result
+  // arrives as an edit of the deferred reply.
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  assert.match(replyTextOf(editReplies[0]), /Cleaned up 1 FG role/i);
 });
 
 test("/fg cleanup does not delete a role when the owner fetch fails transiently", async () => {
@@ -2382,13 +2434,13 @@ test("/fg cleanup does not delete a role when the owner fetch fails transiently"
     roles: [fgRole],
     fetchMemberErrors: { [OTHER_ID]: new Error("Service Unavailable") },
   });
-  const { interaction, replies } = createInteraction({ action: "cleanup" });
+  const { interaction, editReplies } = createInteraction({ action: "cleanup" });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
   assert.equal(fgRole.deleted, false);
   assert.deepEqual(config.getSettings().fgRoleOwners, { [FG_ROLE_ID]: OTHER_ID });
-  assert.match(replyTextOf(replies[0]), /Nothing to clean up/i);
+  assert.match(replyTextOf(editReplies[0]), /Nothing to clean up/i);
 });
 
 test("/fg cleanup deletes the role when the owner fetch is a 10007 Unknown Member", async () => {
@@ -2415,13 +2467,58 @@ test("/fg cleanup deletes the role when the owner fetch is a 10007 Unknown Membe
       [OTHER_ID]: Object.assign(new Error("Unknown Member"), { code: 10007 }),
     },
   });
-  const { interaction, replies } = createInteraction({ action: "cleanup" });
+  const { interaction, editReplies } = createInteraction({ action: "cleanup" });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
   assert.equal(fgRole.deleted, true);
   assert.deepEqual(config.getSettings().fgRoleOwners, {});
-  assert.match(replyTextOf(replies[0]), /Cleaned up 1 FG role/i);
+  assert.match(replyTextOf(editReplies[0]), /Cleaned up 1 FG role/i);
+});
+
+test("/fg cleanup keeps the role registered when Discord refuses to delete it", async () => {
+  // A failed delete must never count as cleaned up: the role still
+  // exists and is still held, so it stays registered and guarded —
+  // and the failure is reported instead of "Cleaned up 1 FG role".
+  const config = createStore(
+    makeSettings({
+      protectedRoleIds: [FG_ROLE_ID],
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const fgRole = makeRole(FG_ROLE_ID, "Gone FG", 9);
+  (fgRole as unknown as { delete: unknown }).delete = (async () => {
+    throw new Error("Missing Permissions");
+  }) as unknown as typeof fgRole.delete;
+  const { guild } = createGuild({
+    roles: [fgRole],
+    missingMemberIds: [OTHER_ID],
+  });
+  const { interaction, editReplies } = createInteraction({ action: "cleanup" });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(fgRole.deleted, false);
+  assert.deepEqual(config.getSettings().fgRoleOwners, { [FG_ROLE_ID]: OTHER_ID });
+  assert.deepEqual(config.getSettings().fgRoles, {
+    [FG_ROLE_ID]: {
+      assignUserIds: [],
+      assignRoleIds: [],
+      shareUserIds: [],
+      shareRoleIds: [],
+    },
+  });
+  assert.deepEqual(config.getSettings().protectedRoleIds, [FG_ROLE_ID]);
+  assert.match(replyTextOf(editReplies[0]), /Couldn't delete 1 FG role/i);
+  assert.doesNotMatch(replyTextOf(editReplies[0]), /Cleaned up 1 FG role/i);
 });
 
 test("/fg share errors are ephemeral plain text", async () => {
@@ -2483,7 +2580,7 @@ test("/fg create by a staff admin works without being whitelisted", async () => 
     roles: [makeRole(BASE_ROLE_ID, "FG Base", 10)],
     memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] },
   });
-  const { interaction, replies } = createInteraction({
+  const { interaction, editReplies } = createInteraction({
     action: "create",
     strings: { name: "Admin FG" },
   });
@@ -2497,7 +2594,7 @@ test("/fg create by a staff admin works without being whitelisted", async () => 
 
   assert.equal(createdRoles.length, 1);
   assert.deepEqual(createdRoles[0].colors, { primaryColor: "#800080" });
-  assert.match(replyTextOf(replies[0]), /Admin FG is your FG role now/i);
+  assert.match(replyTextOf(editReplies[0]), /Admin FG is your FG role now/i);
 });
 
 test("/fg auth add by a staff admin works without being whitelisted", async () => {
@@ -3090,7 +3187,8 @@ test("/fg drop gives back a shared FG role and frees the slot", async () => {
   } finally {
     restoreFetch();
   }
-  assert.match(replyTextOf(create.replies[0]), /My FG is your FG role now/i);
+  // The create path defers first, so its reply is an edit.
+  assert.match(replyTextOf(create.editReplies[0]), /My FG is your FG role now/i);
 });
 
 test("/fg drop with no FG role errors", async () => {
@@ -3763,10 +3861,10 @@ test("/fg members errors for a caller with no FG role to report on", async () =>
   assert.match(replyTextOf(followUps[0]), /aren't authorised to share an FG role/i);
 });
 
-test("/fg members defers before the slow full-server member fetch", async () => {
+test("/fg members defers before the slow full-server member list", async () => {
   // Regression test for the members timeout: the list needs a
-  // full-server fetch, which outlasts Discord's 3-second slash
-  // window — so the defer must come before any fetch, not after.
+  // full-server REST list, which outlasts Discord's 3-second slash
+  // window — so the defer must come before any list call, not after.
   const config = createStore(
     makeSettings({
       fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
@@ -3789,17 +3887,19 @@ test("/fg members defers before the slow full-server member fetch", async () => 
     action: "members",
   });
   const order: string[] = [];
-  const fetchImpl = guild.members.fetch as (
-    arg?: string | { user?: string },
-  ) => Promise<unknown>;
-  (guild.members as unknown as { fetch: unknown }).fetch = (async (
-    arg?: string | { user?: string },
-  ) => {
-    const result = await fetchImpl(arg);
+  const listImpl = guild.members.list as (opts?: {
+    after?: string;
+    limit?: number;
+  }) => Promise<unknown>;
+  (guild.members as unknown as { list: unknown }).list = (async (opts?: {
+    after?: string;
+    limit?: number;
+  }) => {
+    const result = await listImpl(opts);
     await new Promise((resolve) => setTimeout(resolve, 150));
-    order.push("fetch-done");
+    order.push("list-done");
     return result;
-  }) as typeof fetchImpl;
+  }) as typeof listImpl;
   const deferImpl = interaction.deferReply;
   (interaction as unknown as { deferReply: unknown }).deferReply = (async (
     options?: { ephemeral?: boolean },
@@ -3815,6 +3915,126 @@ test("/fg members defers before the slow full-server member fetch", async () => 
   assert.equal(editReplies.length, 1);
   const embed = editReplies[0].embeds?.[0]?.toJSON() as { title?: string };
   assert.equal(embed.title, "Members of My FG");
+});
+
+test("/fg members lists a holder who was never in the member cache", async () => {
+  // Regression test for the live bug: the old gateway full fetch
+  // needs the Guild Members intent this bot does not request, hung
+  // until its 120-second timeout, and then reported "Nobody holds
+  // the role" for a role people actually hold. The REST list reads
+  // the server's real roster, so a holder the bot never cached
+  // still shows up. Sam is never fetched (getMember is never called
+  // for them) before the command runs.
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: {
+      [MEMBER_ID]: [FG_ROLE_ID],
+      [OTHER_ID]: [FG_ROLE_ID],
+    },
+  });
+  getMember(MEMBER_ID);
+  const { interaction, editReplies } = createInteraction({
+    action: "members",
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  const embed = editReplies[0].embeds?.[0]?.toJSON() as {
+    description?: string;
+  };
+  const lines = (embed.description ?? "").split("\n");
+  assert.equal(lines[0], "Alex — Owner");
+  assert.ok(lines.includes("Sam"));
+});
+
+test("/fg members pages the REST list past 1000 members", async () => {
+  // The REST list returns at most 1000 members per page: with more
+  // holders than that, the list must follow `after` to the next
+  // page instead of stopping at 1000.
+  const holderIds = Array.from(
+    { length: 1001 },
+    (_, i) => String(4000000000000000 + i + 1),
+  );
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const memberRoleIds: Record<string, string[]> = {
+    [MEMBER_ID]: [FG_ROLE_ID],
+  };
+  for (const id of holderIds) memberRoleIds[id] = [FG_ROLE_ID];
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds,
+  });
+  getMember(MEMBER_ID);
+  const { interaction, editReplies } = createInteraction({
+    action: "members",
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  const embed = editReplies[0].embeds?.[0]?.toJSON() as {
+    description?: string;
+  };
+  const lines = (embed.description ?? "").split("\n");
+  // 1002 holders: 25 names shown, the rest on the "+N more" line.
+  assert.equal(lines.length, 26);
+  assert.equal(lines[0], "Alex — Owner");
+  assert.equal(lines[25], "+977 more");
+});
+
+test("/fg members errors plainly when the member list fails", async () => {
+  // A failed list must never masquerade as an empty role: the user
+  // gets an error to retry, not "Nobody holds the role".
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  (guild.members as unknown as { list: unknown }).list = (async () => {
+    throw new Error("REST list failed");
+  }) as unknown as typeof guild.members.list;
+  const { interaction, defers, followUps } = createInteraction({
+    action: "members",
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  assert.match(replyTextOf(followUps[0]), /couldn't list the server's members/i);
 });
 
 test("/fg share accept DMs the FG owner when someone else shares their role", async () => {
@@ -4328,7 +4548,7 @@ test("/fg create allows a target who only holds a shared FG role", async () => {
     roles: [makeRole(BASE_ROLE_ID, "FG Base", 10), makeRole(FG_ROLE_ID, "My FG", 9)],
     memberRoleIds: { [OTHER_ID]: [FG_ROLE_ID] },
   });
-  const { interaction, replies, defers } = createInteraction({
+  const { interaction, replies, editReplies, defers } = createInteraction({
     action: "create",
     memberId: OTHER_ID,
     strings: { name: "Second FG" },
@@ -4342,8 +4562,11 @@ test("/fg create allows a target who only holds a shared FG role", async () => {
   }
 
   assert.equal(createdRoles.length, 1);
-  assert.deepEqual(defers, []);
-  assert.match(replyTextOf(replies[0]), /created/i);
+  // The create path defers first (the avatar fetch is slow), so the
+  // reply arrives as an edit of the deferred reply.
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  assert.deepEqual(replies, []);
+  assert.match(replyTextOf(editReplies[0]), /created/i);
   assert.equal(addedByMember.get(OTHER_ID)?.length, 1);
   // No auto-main: this was not their first FG role (they already
   // held the shared one), so the stored main stays unset and their
@@ -5086,7 +5309,9 @@ test("/fg top renders the single custom emote list, defaults otherwise", async (
   const rows = (boardEmbedOf(replies[0], 0).description ?? "").split("\n");
   assert.equal(rows[1], `<:gold:111111111111111111> <@&${FG_ROLE_ID}> - **3** msgs · **0.5h**`);
   assert.equal(rows[2], `🔥 <@&${roleB}> - **2** msgs · **0.3h**`);
-  assert.equal(rows[3], `🥉 <@&${roleC}> - **1** msg · **0.2h**`);
+  // 600 s of voice is 0.166…h — the compact display floors, so it
+  // reads 0.1h, never the rounded-up 0.2h.
+  assert.equal(rows[3], `🥉 <@&${roleC}> - **1** msg · **0.1h**`);
 });
 
 // /fg board setup / off (slash)
@@ -5513,12 +5738,11 @@ test("/fg me opens on the 1d page with the role, avatar, and window footer", asy
   assert.equal(embedAuthorOf(replies[0]), "Alex");
   assert.match(embedThumbnailOf(replies[0]), /222222222222222222/);
   assert.equal(embedFooterOf(replies[0]), "1d — Page 1/3");
-  // Exactly four fields, and nothing else: no Created/Joined, no
-  // Top Channels, no Charts, no lookback footer.
+  // Exactly three fields, and nothing else: no Created/Joined, no
+  // Top Channels, no Charts, no Server Ranks, no lookback footer.
   assert.deepEqual(replyFieldNamesOf(replies[0]), [
     "Messages",
     "Voice Activity",
-    "Server Ranks",
     "Rank in crew",
   ]);
   assert.doesNotMatch(JSON.stringify(replies[0]), /Created On|Joined On|Top Channels|Charts|Server Lookback|▁|▂/);
@@ -5527,7 +5751,6 @@ test("/fg me opens on the 1d page with the role, avatar, and window footer", asy
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
   assert.equal(value("Messages"), "2 messages");
   assert.equal(value("Voice Activity"), "0h");
-  assert.equal(value("Server Ranks"), "Message #1\nVoice #1");
   assert.equal(value("Rank in crew"), "#1 of 1");
   // Page 1 has only Next.
   assert.deepEqual(
@@ -5564,7 +5787,6 @@ test("/fg me pages flip with Prev/Next and show each window's numbers", async ()
   assert.equal(embedFooterOf(next.updates[0]), "7d — Page 2/3");
   assert.equal(fieldsOf(next.updates[0])("Messages"), "5 messages");
   assert.equal(fieldsOf(next.updates[0])("Voice Activity"), "1h");
-  assert.equal(fieldsOf(next.updates[0])("Server Ranks"), "Message #1\nVoice #1");
   assert.deepEqual(
     replyButtonsOf(next.updates[0]).map((button) => button.label),
     ["Prev", "Next"],
@@ -5720,7 +5942,6 @@ test("/fg me @user shows that person's board, ranked against everyone", async ()
   assert.equal(embedFooterOf(replies[0]), "1d — Page 1/3");
   const fields = embedFieldsOf(replies[0]);
   const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
-  assert.equal(value("Server Ranks"), "Message #2\nVoice —");
   assert.equal(value("Rank in crew"), "#2 of 2");
   assert.equal(value("Messages"), "3 messages");
   assert.equal(value("Voice Activity"), "0h");
@@ -5762,10 +5983,8 @@ test("/fg me with no activity shows zeros and no rank yet", async () => {
   assert.deepEqual(replyFieldNamesOf(replies[0]), [
     "Messages",
     "Voice Activity",
-    "Server Ranks",
     "Rank in crew",
   ]);
-  assert.equal(value("Server Ranks"), "Message —\nVoice —");
   assert.equal(value("Rank in crew"), "Not ranked yet");
   assert.equal(value("Messages"), "0 messages");
   assert.equal(value("Voice Activity"), "0h");
@@ -5857,7 +6076,7 @@ test("/fg cleanup prunes authorisations for FG owners sharing someone else's rol
   const fgRole = makeRole(FG_ROLE_ID, "My FG", 9);
   const otherRole = makeRole(SECOND_FG_ROLE_ID, "Other FG", 8);
   const { guild } = createGuild({ roles: [fgRole, otherRole] });
-  const { interaction, replies } = createInteraction({ action: "cleanup" });
+  const { interaction, editReplies } = createInteraction({ action: "cleanup" });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
@@ -5865,7 +6084,7 @@ test("/fg cleanup prunes authorisations for FG owners sharing someone else's rol
   assert.equal(fgRole.deleted, false);
   assert.equal(otherRole.deleted, false);
   assert.deepEqual(config.getSettings().fgRoleSharers, {});
-  assert.match(replyTextOf(replies[0]), /1 authorisation/i);
+  assert.match(replyTextOf(editReplies[0]), /1 authorisation/i);
 });
 
 test("a stale share authorisation cannot complete the accept", async () => {

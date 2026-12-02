@@ -9,7 +9,7 @@ import {
   type LeaderboardTimeframe,
 } from "./activity.js";
 import { wildFieldEmbed } from "./embeds.js";
-import { describeDiscordError } from "./reply.js";
+import { describeDiscordError, isUnknownMessageError } from "./reply.js";
 
 /**
  * The FG leaderboard, Bleed-style: ONE board for both voice and
@@ -387,10 +387,21 @@ async function refreshOneGuild(
       });
       return;
     } catch (error) {
-      // Deleted by hand (or the edit was rejected): fall through
-      // and re-post below, storing the new id.
+      // Only a deleted message (10008 Unknown Message) means the
+      // board is gone and must be re-posted. Any other failure —
+      // a transient fetch blip, an edit rejected for permissions —
+      // keeps the stored id and retries on the next 30-second tick:
+      // re-posting on those would orphan the old board and post a
+      // duplicate every refresh.
+      if (!isUnknownMessageError(error)) {
+        logBoardWarning(
+          `board edit failed in server ${guild.id} (stored message ${storedId} kept, will retry next refresh):`,
+          error,
+        );
+        return;
+      }
       logBoardWarning(
-        `re-posting the board in server ${guild.id} (stored message ${storedId} could not be edited):`,
+        `re-posting the board in server ${guild.id} (stored message ${storedId} was deleted):`,
         error,
       );
     }

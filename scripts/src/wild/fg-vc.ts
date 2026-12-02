@@ -71,6 +71,12 @@ export interface FgVcRotationResult {
   updated: FgVcChange[];
   /** Roles the rotation could not handle (create/rename/delete failed). */
   skipped: Array<{ roleId: string; roleName: string; reason: string }>;
+  /**
+   * How many FG crews had activity in the last 7 days (the top 7
+   * list's length). The rotation summary uses it to tell "no FG role
+   * has activity" apart from "the channels already match the top 7".
+   */
+  topCount?: number;
 }
 
 export interface FgVcSetupResult {
@@ -251,10 +257,12 @@ async function logVcChange(
  * Run one rotation for a guild: top 7 by last-7-days score get a VC,
  * every other mapped VC is deleted (occupied or not), renamed roles
  * get their VC renamed. A VC deleted by hand is treated as missing
- * and recreated if the role is still top 7. Roles whose Discord role
- * no longer exists are skipped entirely — /fg cleanup owns stale
- * registrations. The timestamp is persisted even when nothing
- * changed, so a restart never re-runs the same rotation.
+ * and recreated if the role is still top 7. A role deleted from
+ * Discord still has its mapped VC deleted (its registration stays —
+ * /fg cleanup owns stale registrations). The timestamp advances only
+ * when the rotation ran cleanly; a rotation with anything skipped
+ * leaves the old timestamp, so the hourly check retries instead of
+ * waiting a full week.
  */
 export async function rotateFgVcs(
   guild: Guild,
@@ -292,6 +300,7 @@ export async function rotateFgVcs(
     renamed: [],
     updated: [],
     skipped: [],
+    topCount: 0,
   };
   // Drop mappings whose channel is gone (deleted by hand): treated
   // as missing, recreated below when the role is top 7.
@@ -304,6 +313,7 @@ export async function rotateFgVcs(
 
   const top = rankWeeklyFgCrews(activity, guild.id, settings, nowMs);
   const topIds = new Set(top.map((entry) => entry.roleId));
+  result.topCount = top.length;
 
   // Roles that fell out of the top 7 lose their VC, occupied or not.
   for (const [roleId, channelId] of Object.entries(channels)) {
@@ -335,11 +345,28 @@ export async function rotateFgVcs(
   for (const entry of top) {
     const role = guild.roles.cache.get(entry.roleId);
     if (!role) {
-      result.skipped.push({
-        roleId: entry.roleId,
-        roleName: entry.roleId,
-        reason: "role no longer exists in this server",
-      });
+      // The role is gone from Discord but still has recent activity,
+      // so it still ranks in the top 7 — its VC must go with it, or
+      // it would survive forever (the fell-out loop above skips
+      // anything still in the top 7). The registration itself stays:
+      // /fg cleanup owns stale FG roles. When the VC is deleted (or
+      // there was none), the rotation handled it — no skipped entry.
+      const mappedId = channels[entry.roleId];
+      const mapped = mappedId ? guild.channels.cache.get(mappedId) : undefined;
+      if (mapped && typeof (mapped as { delete?: unknown }).delete === "function") {
+        try {
+          await (mapped as { delete: () => Promise<unknown> }).delete();
+          delete channels[entry.roleId];
+          result.deleted.push({ roleId: entry.roleId, roleName: entry.roleId, channelId: mapped.id });
+          await logVcChange(guild, settings, "FG voice channel removed", entry.roleId);
+        } catch (error) {
+          logVcWarning(`could not delete FG voice channel for deleted role ${entry.roleId}:`, error);
+          result.skipped.push({ roleId: entry.roleId, roleName: entry.roleId, reason: "could not delete its voice channel" });
+        }
+      } else {
+        // No channel to delete — just drop the stale mapping.
+        delete channels[entry.roleId];
+      }
       continue;
     }
     const existingId = channels[entry.roleId];
@@ -392,7 +419,13 @@ export async function rotateFgVcs(
   await store.set(guild.id, {
     ...settings,
     fgVcChannels: channels,
-    fgVcLastRotationMs: nowMs,
+    // Only advance the schedule when the rotation ran cleanly. A
+    // rotation with anything skipped leaves the old timestamp, so
+    // the hourly check retries instead of waiting a full week —
+    // otherwise one failed channel would stall the rotation for
+    // seven days.
+    fgVcLastRotationMs:
+      result.skipped.length === 0 ? nowMs : settings.fgVcLastRotationMs,
   });
   return result;
 }

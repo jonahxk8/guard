@@ -47,6 +47,7 @@ import {
   isBotAdmin,
   isFgSharer,
   isWhitelisted,
+  listAllGuildMembers,
 } from "./authorization.js";
 import { memberDisplayName, roleDisplayName, roleMention } from "./names.js";
 import {
@@ -554,11 +555,23 @@ async function replyText(
   // property: discord.js builds the reply payload from named fields
   // only, so it never reaches Discord. The prefix adapter reads it to
   // auto-delete visible error replies.
-  await interaction.reply({
+  //
+  // Deferred-aware: handlers that defer first (create, color
+  // dominant) reply by EDITING the deferred reply, since Discord
+  // refuses a second reply after a defer. Every deferred handler
+  // replies exactly once per path, so editReply is the right call.
+  const options = {
     embeds: [wildMessageEmbed(content)],
     ephemeral: true,
     [WILD_ERROR_REPLY]: isError,
-  } as Parameters<ChatInputCommandInteraction["reply"]>[0]);
+  } as Parameters<ChatInputCommandInteraction["reply"]>[0];
+  if (interaction.deferred) {
+    await interaction.editReply(
+      options as Parameters<ChatInputCommandInteraction["editReply"]>[0],
+    );
+  } else {
+    await interaction.reply(options);
+  }
 }
 
 function hasManageServer(interaction: ChatInputCommandInteraction): boolean {
@@ -619,15 +632,45 @@ async function saveSettings(
   settings: GuildSettings,
   successMessage: string,
 ): Promise<void> {
+  // A handler that deferred first (cleanup) must answer by editing
+  // the deferred reply, not by replying again — replying again would
+  // throw "already acknowledged". Handlers that never deferred reply
+  // as before. Errors after a defer go out as follow-ups.
+  const savedReply = async (content: string, isError: boolean): Promise<void> => {
+    if (interaction.deferred) {
+      if (isError) {
+        await interaction.followUp({
+          embeds: [wildMessageEmbed(content)],
+          ephemeral: true,
+          [WILD_ERROR_REPLY]: true,
+        } as Parameters<ChatInputCommandInteraction["followUp"]>[0]);
+      } else {
+        await interaction.editReply({
+          embeds: [wildMessageEmbed(content)],
+        });
+      }
+    } else {
+      await replyText(interaction, content, isError);
+    }
+  };
+  // Save and reply are separate steps: if the save succeeds but the
+  // success reply throws, the settings are still saved — reporting
+  // "Couldn't save that" would be a lie. A failed success reply is
+  // just a lost confirmation.
+  let saved = true;
   try {
     await store.set(interaction.guildId!, settings);
-    await replyText(interaction, successMessage, false);
   } catch {
-    await replyText(
-      interaction,
-      "Couldn't save that. Check the bot's settings storage and try again.",
-    );
+    saved = false;
   }
+  if (!saved) {
+    await savedReply(
+      "Couldn't save that. Check the bot's settings storage and try again.",
+      true,
+    ).catch(() => undefined);
+    return;
+  }
+  await savedReply(successMessage, false).catch(() => undefined);
 }
 
 /** The caller's own FG role, if they have one that still exists. */
@@ -721,11 +764,11 @@ async function repairMainsForRemovedRoles(
     removedRoleIds.includes(roleId),
   );
   if (affected.length === 0) return;
-  const members = await guild.members.fetch().catch(() => null);
+  const members = await listAllGuildMembers(guild);
   if (!members) return;
   const next = store.get(guild.id);
   for (const [userId] of affected) {
-    const member = (members as Map<string, GuildMember>).get(userId);
+    const member = members.get(userId);
     if (!member) continue;
     const resolved = resolveMainFgRole(member, next);
     if (resolved.main === null) delete next.fgMains[userId];
@@ -842,7 +885,15 @@ async function createFgRole(
   }
 
   // The role takes the color of the assignee's profile picture. When
-  // the avatar can't be read, use the default color and say so.
+  // the avatar can't be read, use the default color and say so. The
+  // avatar fetch hits the CDN with no timeout, and the role create
+  // that follows is another REST round-trip — defer first, so a slow
+  // avatar doesn't blow Discord's 3-second slash window. The prefix
+  // adapter answers the defer immediately with a "Checking…" message
+  // and edits it with the result.
+  if (typeof interaction.deferReply === "function") {
+    await interaction.deferReply({ ephemeral: true });
+  }
   const avatarColor = await getMemberAvatarDominantColor(target);
   const primary = avatarColor ?? DEFAULT_AVATAR_COLOR;
   const colorNote = avatarColor
@@ -1053,7 +1104,12 @@ async function handleColorCommand(
   let choice = resolved.choice;
   let avatarNote = "";
   if (choice.kind === "dominant") {
-    // The role takes the color of your profile picture.
+    // The role takes the color of your profile picture. The avatar
+    // fetch hits the CDN with no timeout — defer first, so a slow
+    // fetch doesn't blow Discord's 3-second slash window.
+    if (typeof interaction.deferReply === "function") {
+      await interaction.deferReply({ ephemeral: true });
+    }
     const member = await guild.members
       .fetch(interaction.user.id)
       .catch(() => null);
@@ -1369,7 +1425,18 @@ async function handleRemoveCommand(
     // Confirmation with a live collector: never auto-delete.
     [WILD_KEEP_REPLY]: true,
   } as Parameters<ChatInputCommandInteraction["reply"]>[0]);
-  const confirm = await interaction.fetchReply();
+  // Best-effort only: if the reply can't be fetched, there is no
+  // message to attach the collector to. The confirmation stays up
+  // but its buttons won't work — far better than the catch-all
+  // sending a spurious "couldn't complete that" next to a live
+  // confirmation.
+  let confirm: Message | null = null;
+  try {
+    confirm = await interaction.fetchReply();
+  } catch {
+    confirm = null;
+  }
+  if (!confirm) return;
   const collector = confirm.createMessageComponentCollector({
     componentType: ComponentType.Button,
     time: SHARE_TIMEOUT_MS,
@@ -1530,6 +1597,16 @@ async function handleListCommand(
     return;
   }
   const entries = Object.entries(settings.fgRoleOwners).slice(0, 25);
+  // Defer FIRST: the owner fetches below are up to 25 parallel REST
+  // round-trips, which can outlast Discord's 3-second slash window
+  // on a slow connection. The list is sent by editing the deferred
+  // reply; the prefix adapter answers the defer immediately with a
+  // "Checking…" message and edits it with the list.
+  let deferred = false;
+  if (typeof interaction.deferReply === "function") {
+    await interaction.deferReply({ ephemeral: true });
+    deferred = true;
+  }
   // One line per FG role in the DESCRIPTION: the role as an @mention,
   // then the owner's plain display name as text, never an @ mention.
   // (Discord does not render mentions in embed field NAMES — they show
@@ -1556,11 +1633,18 @@ async function handleListCommand(
         (extra > 0
           ? `\nShowing ${lines.length} of ${Object.keys(settings.fgRoleOwners).length} FG roles.`
           : "");
-  await interaction.reply({
+  const listOptions = {
     embeds: [wildEmbed("FG roles", description)],
     ephemeral: true,
     allowedMentions: { parse: [] },
-  });
+  } as Parameters<ChatInputCommandInteraction["reply"]>[0];
+  if (deferred) {
+    await interaction.editReply(
+      listOptions as Parameters<ChatInputCommandInteraction["editReply"]>[0],
+    );
+  } else {
+    await interaction.reply(listOptions);
+  }
 }
 
 async function handleCleanupCommand(
@@ -1571,9 +1655,38 @@ async function handleCleanupCommand(
   const guild = interaction.guild!;
   const settings = store.get(guild.id);
   const nextSettings = store.get(guild.id);
+  // Defer FIRST: cleanup force-fetches every FG role's owner one by
+  // one before replying, which outlasts Discord's 3-second slash
+  // window with more than a handful of FG roles. The reply is sent
+  // by editing the deferred reply (see saveSettings and cleanupReply
+  // below); the prefix adapter answers the defer immediately with a
+  // "Checking…" message and edits it with the result.
+  let deferred = false;
+  if (typeof interaction.deferReply === "function") {
+    await interaction.deferReply({ ephemeral: true });
+    deferred = true;
+  }
+  const cleanupReply = async (content: string, isError = false): Promise<void> => {
+    if (deferred) {
+      if (isError) {
+        await interaction.followUp({
+          embeds: [wildMessageEmbed(content)],
+          ephemeral: true,
+          [WILD_ERROR_REPLY]: true,
+        } as Parameters<ChatInputCommandInteraction["followUp"]>[0]);
+      } else {
+        await interaction.editReply({
+          embeds: [wildMessageEmbed(content)],
+        });
+      }
+    } else {
+      await replyText(interaction, content, isError);
+    }
+  };
   let removed = 0;
   let unregistered = 0;
   const removedRoleIds: string[] = [];
+  const failedDeletes: string[] = [];
   for (const [roleId, ownerId] of Object.entries(settings.fgRoleOwners)) {
     const role = guild.roles.cache.get(roleId);
     if (!role) {
@@ -1608,7 +1721,19 @@ async function handleCleanupCommand(
       }
     }
     if (ownerGone) {
-      await role.delete("FG role owner left the server").catch(() => undefined);
+      // Only unregister (and count) the role when Discord actually
+      // deleted it: if the delete fails (role order / permissions),
+      // the role still exists and is still held, so it stays
+      // registered and guarded — and the failure is reported instead
+      // of counted as cleaned up.
+      const deleted = await role
+        .delete("FG role owner left the server")
+        .then(() => true)
+        .catch(() => false);
+      if (!deleted) {
+        failedDeletes.push(roleDisplayName(role));
+        continue;
+      }
       delete nextSettings.fgRoles[roleId];
       delete nextSettings.fgRoleOwners[roleId];
       delete nextSettings.fgRoleSharers[roleId];
@@ -1651,13 +1776,34 @@ async function handleCleanupCommand(
     if (kept.length === 0) delete nextSettings.fgRoleSharers[roleId];
     else nextSettings.fgRoleSharers[roleId] = kept;
   }
-  if (removed === 0 && unregistered === 0 && prunedSharers === 0) {
-    await replyText(interaction, "Nothing to clean up — every FG role has an owner here.", false);
+  const changed = removed > 0 || unregistered > 0 || prunedSharers > 0;
+  if (!changed && failedDeletes.length === 0) {
+    await cleanupReply("Nothing to clean up — every FG role has an owner here.", false);
     return;
   }
-  let cleanupMessage = `Cleaned up ${removed} FG role${removed === 1 ? "" : "s"} whose owner left, and removed ${unregistered} stale entr${unregistered === 1 ? "y" : "ies"}.`;
-  if (prunedSharers > 0) {
-    cleanupMessage += ` Also removed ${prunedSharers} authorisation${prunedSharers === 1 ? "" : "s"} for FG owners who were listed to share someone else's role.`;
+  const parts: string[] = [];
+  if (changed) {
+    parts.push(
+      `Cleaned up ${removed} FG role${removed === 1 ? "" : "s"} whose owner left, and removed ${unregistered} stale entr${unregistered === 1 ? "y" : "ies"}.`,
+    );
+    if (prunedSharers > 0) {
+      parts.push(
+        `Also removed ${prunedSharers} authorisation${prunedSharers === 1 ? "" : "s"} for FG owners who were listed to share someone else's role.`,
+      );
+    }
+  }
+  if (failedDeletes.length > 0) {
+    parts.push(
+      `Couldn't delete ${failedDeletes.length} FG role${failedDeletes.length === 1 ? "" : "s"} (${failedDeletes.join(", ")}) — the bot couldn't manage ${failedDeletes.length === 1 ? "it" : "them"}. ${failedDeletes.length === 1 ? "It is" : "They are"} still registered and guarded; check the bot's role position and try again.`,
+    );
+  }
+  const cleanupMessage = parts.join(" ");
+  if (!changed) {
+    // Nothing to save — only the failures to report. Informational,
+    // not an error reply, so it is not auto-deleted after 10 seconds
+    // on prefix.
+    await cleanupReply(cleanupMessage, false);
+    return;
   }
   await saveSettings(
     interaction,
@@ -1772,7 +1918,10 @@ async function handleKickCommand(
   }
   const role = resolved.role;
   const memberUser = interaction.options.getUser("member", true);
-  const target = await guild.members.fetch(memberUser.id).catch(() => null);
+  // Fresh fetch: whether the target holds the role is the decision
+  // here, and a cached member could still show a role already
+  // removed (or miss one just granted).
+  const target = await fetchMemberFresh(guild, memberUser.id);
   if (!target) {
     await replyText(interaction, "That person must be a member of this server first.");
     return;
@@ -1834,10 +1983,15 @@ async function handleKickCommand(
  * /fg members — who currently holds the caller's FG role, owner
  * first (marked), then the other members, plain display names, one
  * per line. The role is worked out from the caller, exactly like
- * /fg share. Members are read with a plain member fetch (REST, no
- * privileged intent needed) so the list is the real holders, not
- * just whoever happens to be in the bot's member cache. Capped at
- * 25 names with a "+N more" line; never pings anyone.
+ * /fg share. Members are listed over REST (listAllGuildMembers,
+ * 1000 per page, no privileged intent needed) so the list is the
+ * real holders, not just whoever happens to be in the bot's member
+ * cache — and so it works at all: the old gateway full fetch needs
+ * the Guild Members intent this bot does not request, hung until
+ * its 120-second timeout, and then reported "Nobody holds the
+ * role" for a role people actually hold. A failed list is now an
+ * error reply, never an empty list. Capped at 25 names with a
+ * "+N more" line; never pings anyone.
  */
 async function handleMembersCommand(
   interaction: ChatInputCommandInteraction,
@@ -1845,13 +1999,14 @@ async function handleMembersCommand(
 ): Promise<void> {
   const guild = interaction.guild!;
   const settings = store.get(guild.id);
-  // Defer FIRST: listing holders needs a full-server member fetch
-  // (guild.members.fetch() with no arguments), which takes longer
-  // than Discord's 3-second slash window on any real server — the
+  // Defer FIRST: listing holders needs a full-server member list
+  // (listAllGuildMembers, paged REST), which takes longer than
+  // Discord's 3-second slash window on any real server — the
   // interaction expired before the list was ready, so the bot showed
   // nothing at all. The defer is ephemeral, like the reply, and the
-  // list is sent by editing it. The prefix fake has no deferReply,
-  // so this is a no-op there — the prefix path replies as before.
+  // list is sent by editing it. The prefix adapter answers the
+  // defer immediately with a "Checking…" message and edits it with
+  // the list, so prefix users see something instantly too.
   let deferred = false;
   if (typeof interaction.deferReply === "function") {
     await interaction.deferReply({ ephemeral: true });
@@ -1883,12 +2038,16 @@ async function handleMembersCommand(
   }
   const role = resolved.role;
   const ownerId = settings.fgRoleOwners[role.id];
-  const allMembers = await guild.members.fetch().catch(() => null);
+  const allMembers = await listAllGuildMembers(guild);
+  if (!allMembers) {
+    await membersError(
+      "Couldn't list the server's members right now — try again in a moment.",
+    );
+    return;
+  }
   const holders: GuildMember[] = [];
-  if (allMembers) {
-    for (const holder of allMembers.values()) {
-      if (holder.roles.cache.has(role.id)) holders.push(holder);
-    }
+  for (const holder of allMembers.values()) {
+    if (holder.roles.cache.has(role.id)) holders.push(holder);
   }
   const ownerFirst = [...holders].sort((a, b) => {
     if (a.id === ownerId) return -1;
@@ -2171,7 +2330,15 @@ async function askAuthMove(
     // Confirmation with a live collector: never auto-delete.
     [WILD_KEEP_REPLY]: true,
   } as Parameters<ChatInputCommandInteraction["reply"]>[0]);
-  const confirm = await interaction.fetchReply();
+  // Best-effort only: if the reply can't be fetched, there is no
+  // message to attach the collector to (same pattern as /fg remove).
+  let confirm: Message | null = null;
+  try {
+    confirm = await interaction.fetchReply();
+  } catch {
+    confirm = null;
+  }
+  if (!confirm) return;
   const collector = confirm.createMessageComponentCollector({
     componentType: ComponentType.Button,
     time: SHARE_TIMEOUT_MS,
@@ -2421,10 +2588,16 @@ async function finishShareOffer(
   store: ConfigStore,
 ): Promise<boolean> {
   if (button.user.id !== targetId) {
-    await button.reply({
-      embeds: [wildMessageEmbed("This FG role offer is for the mentioned member.")],
-      ephemeral: true,
-    });
+    // A failed reply here must never throw: this branch is called
+    // from a collector listener, and an unhandled rejection inside
+    // one would crash the process (Node has no unhandledRejection
+    // handler of its own for this — see wild.ts).
+    await button
+      .reply({
+        embeds: [wildMessageEmbed("This FG role offer is for the mentioned member.")],
+        ephemeral: true,
+      })
+      .catch(() => undefined);
     return false;
   }
 
@@ -2465,7 +2638,7 @@ async function finishShareOffer(
     return true;
   }
 
-  const target = await guild.members.fetch(targetId).catch(() => null);
+  const target = await fetchMemberFresh(guild, targetId);
   const botMember = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
   if (
     !target ||
@@ -2752,9 +2925,9 @@ async function handleShareCommand(
   // Discord gives a slash interaction 3 seconds before it expires, and
   // those fetches can exceed that on a slow connection. The defer is
   // public, not ephemeral: the offer itself is a public message, so it
-  // is sent by editing the deferred reply. The prefix fake has no
-  // deferReply, so this is a no-op there — the prefix path replies
-  // exactly as before.
+  // is sent by editing the deferred reply. The prefix adapter answers
+  // the defer immediately with a "Checking…" message and edits it with
+  // the offer, so prefix users see something instantly too.
   let deferred = false;
   if (typeof interaction.deferReply === "function") {
     await interaction.deferReply();
@@ -2911,7 +3084,15 @@ async function handleShareCommand(
       return;
     }
     if (button.user.id !== target.id) {
-      await finishShareOffer(button, guild, requester.id, target.id, role.id, store);
+      // Wrong-user clicks get a polite ephemeral note. Guarded: the
+      // reply inside can fail (deleted message, lost interaction),
+      // and a throw here would be an unhandled rejection inside a
+      // collector listener.
+      try {
+        await finishShareOffer(button, guild, requester.id, target.id, role.id, store);
+      } catch {
+        // Nothing to do — the clicker simply gets no note.
+      }
       return;
     }
     if (finishing) {
@@ -2963,15 +3144,6 @@ async function handleShareCommand(
   });
 }
 
-/**
- * /fg top — Statbot's `s?t` parallel: a 14-day lookback overview
- * (top message crews, top voice crews, top message channels, top
- * voice channels) plus the drill-down — all FG roles ranked by
- * all-time total score, messages and voice shown separately. Plain
- * names, never mentions — the board never pings anyone. Open to
- * everyone: it is a read-only board. The top-10 list stays all-time
- * (as before); the four top-3 lists are the last 14 days.
- */
 /**
  * /fg top [timeframe] — the FG leaderboard, Bleed-style: one
  * embed in one reply, "FG Leaderboard", top 10 FG crews by
@@ -3149,8 +3321,9 @@ export async function handleBoardEmotesSubmit(
  * stored one (weekly when nothing is stored). Off stops the
  * refresh and leaves the posted message in place. Posting can take
  * longer than Discord's 3-second slash window — defer first
- * (slash), reply by edit. The prefix fake has no deferReply, so
- * this is a no-op there.
+ * (slash), reply by edit. The prefix adapter answers the defer
+ * immediately with a "Checking…" message and edits it with the
+ * result, so prefix users see something instantly too.
  */
 async function handleBoardCommand(
   interaction: ChatInputCommandInteraction,
@@ -3238,23 +3411,23 @@ async function handleBoardCommand(
  * Prev/Next buttons flip pages (help-pager pattern, caller-only
  * clicks, buttons disable after 5 minutes and leave the last
  * page visible). Each page shows ONLY that window: Messages,
- * Voice Activity, Server Ranks for that window, and Rank in crew.
+ * Voice Activity, and Rank in crew.
  * No argument = your own card; with @user = that person's card.
- * Messages, voice, and ranks are per-person across all their FG
- * roles (one person, one count); the FG role shown and the rank
- * inside the crew stay tied to the crew their activity credits
- * (their main FG role). Plain names, no pings. Open to everyone;
- * a person with no FG role gets the plain error — there is
- * nothing to track for them.
+ * Messages and voice are per-person across all their FG roles
+ * (one person, one count); the FG role shown and the rank inside
+ * the crew stay tied to the crew their activity credits (their
+ * main FG role). Plain names, no pings. Open to everyone; a person
+ * with no FG role gets the plain error — there is nothing to track
+ * for them.
  *
  * Cut from the old Statbot-style card: the sparklines/charts,
- * Top Channels, Created On / Joined On, and the "Server Lookback"
- * footer — the page itself says the window ("1d — Page 1/3").
- * Header stays as it was: author = the member's server display
- * name, title = their credited FG role name, thumbnail = avatar.
- * Numbers are minimalist: messages comma-separated with correct
- * singular/plural ("1 message", "29 messages"), voice as compact
- * hours ("0h", "2h", "12.5h").
+ * Top Channels, Created On / Joined On, the "Server Lookback"
+ * footer, and the Server Ranks — the page itself says the window
+ * ("1d — Page 1/3"). Header stays as it was: author = the
+ * member's server display name, title = their credited FG role
+ * name, thumbnail = avatar. Numbers are minimalist: messages
+ * comma-separated with correct singular/plural ("1 message",
+ * "29 messages"), voice as compact hours ("0h", "2h", "12.5h").
  */
 const FG_ME_PAGE_TIMEOUT_MS = 5 * 60 * 1_000;
 const FG_ME_BUTTON_PREFIX = "fg-me:";
@@ -3305,27 +3478,19 @@ function parseMePageButton(
   return { ownerId: rest.slice(0, separator), direction };
 }
 
-/** One /fg me page: the window's counts, ranks, and crew rank. */
+/** One /fg me page: the window's counts and crew rank. */
 function buildMePageEmbed(
   roleName: string,
   authorName: string,
   avatarUrl: string | undefined,
   page: number,
   stats: { messages: number; vcSeconds: number },
-  serverRanks: {
-    message: { rank: number; of: number } | null;
-    voice: { rank: number; of: number } | null;
-  },
   crewRank: { rank: number; of: number } | null,
 ): EmbedBuilder {
   const window = FG_ME_WINDOWS[page];
   const fields: WildField[] = [
     { name: "Messages", value: formatMessageCount(stats.messages) },
     { name: "Voice Activity", value: formatHoursCompact(stats.vcSeconds) },
-    {
-      name: "Server Ranks",
-      value: `Message ${serverRanks.message ? `#${serverRanks.message.rank}` : "—"}\nVoice ${serverRanks.voice ? `#${serverRanks.voice.rank}` : "—"}`,
-    },
     {
       name: "Rank in crew",
       value: crewRank ? `#${crewRank.rank} of ${crewRank.of}` : "Not ranked yet",
@@ -3392,7 +3557,6 @@ async function handleMeCommand(
       avatarUrl,
       page,
       activity.getUserRangeStatsAllRoles(guild.id, targetId, dates),
-      activity.getServerRanks(guild.id, targetId, dates),
       crewRank,
     );
   });
@@ -3557,7 +3721,15 @@ async function handleMainCommand(
     // Confirmation with a live collector: never auto-delete.
     [WILD_KEEP_REPLY]: true,
   } as Parameters<ChatInputCommandInteraction["reply"]>[0]);
-  const confirm = await interaction.fetchReply();
+  // Best-effort only: if the reply can't be fetched, there is no
+  // message to attach the collector to (same pattern as /fg remove).
+  let confirm: Message | null = null;
+  try {
+    confirm = await interaction.fetchReply();
+  } catch {
+    confirm = null;
+  }
+  if (!confirm) return;
   const collector = confirm.createMessageComponentCollector({
     componentType: ComponentType.Button,
     time: SHARE_TIMEOUT_MS,
@@ -3685,7 +3857,15 @@ function vcRotationSummary(result: FgVcRotationResult): string {
     result.updated.length === 0 &&
     result.skipped.length === 0
   ) {
-    lines.push("No changes — no FG role has activity in the last 7 days.");
+    // "No changes" has two very different meanings: nothing to do
+    // because no FG role has activity, or nothing to do because the
+    // channels already match the top 7. The rotation reports how
+    // many crews had activity, so the reply says which one it is.
+    lines.push(
+      (result.topCount ?? 0) > 0
+        ? "No changes — the voice channels already match the top 7."
+        : "No changes — no FG role has activity in the last 7 days.",
+    );
   }
   return lines.join("\n");
 }
@@ -3715,7 +3895,9 @@ async function handleVcCommand(
   const action = interaction.options.getSubcommand();
   // Creating/deleting channels can take longer than Discord's
   // 3-second slash window — defer first (slash), reply by edit.
-  // The prefix fake has no deferReply, so this is a no-op there.
+  // The prefix adapter answers the defer immediately with a
+  // "Checking…" message and edits it with the result, so prefix
+  // users see something instantly too.
   let deferred = false;
   if (typeof interaction.deferReply === "function") {
     await interaction.deferReply({ ephemeral: true });

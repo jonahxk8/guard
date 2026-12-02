@@ -20,6 +20,11 @@ import { fgCommand, handleFgCommand } from "./wild/fg-booster.js";
 import { handleHelpCommand, helpCommand } from "./wild/help.js";
 import { handlePrefixMessage } from "./wild/prefix.js";
 import { ConfigStore } from "./wild/config-store.js";
+import { ActivityStore, ActivityTracker } from "./wild/activity.js";
+import {
+  FG_VC_CHECK_INTERVAL_MS,
+  rotateDueGuilds,
+} from "./wild/fg-vc.js";
 import { describeDiscordError } from "./wild/reply.js";
 import { getUnmanageableRoleIds, guardAuditLogEntry, sweepMissedGrants } from "./wild/role-guard.js";
 
@@ -36,6 +41,26 @@ async function main(): Promise<void> {
   const store = new ConfigStore();
   await store.load();
 
+  // FG activity tracking (chat + VC for FG-role holders): its own
+  // data file, never inside the config. A corrupt activity file
+  // starts empty and is never overwritten — see activity.ts.
+  const activity = new ActivityStore();
+  await activity.load();
+  const tracker = new ActivityTracker(activity, store);
+
+  // Shut down cleanly on a Railway redeploy: flush any unsaved
+  // activity first, so the last seconds of chat/VC are not lost.
+  const flushAndExit = (): void => {
+    const forceTimer = setTimeout(() => process.exit(0), 2_000);
+    forceTimer.unref?.();
+    void tracker
+      .flush()
+      .catch(() => undefined)
+      .finally(() => process.exit(0));
+  };
+  process.once("SIGTERM", flushAndExit);
+  process.once("SIGINT", flushAndExit);
+
   const client = new Client({
     intents: [
       GatewayIntentBits.Guilds,
@@ -45,6 +70,8 @@ async function main(): Promise<void> {
       // (Bot > Privileged Gateway Intents), or prefix commands won't fire.
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.MessageContent,
+      // Needed for VC tracking (VoiceStateUpdate). Not privileged.
+      GatewayIntentBits.GuildVoiceStates,
     ],
   });
 
@@ -86,6 +113,39 @@ async function main(): Promise<void> {
     log(`Invite the bot to a server: ${installUrl.toString()}`);
     log("Global /protect, /whitelist, /status, /setup, /fg, /blacklist, and /help commands are registered.");
     log("Prefix commands also work: ,guard ,whitelist ,status ,logchannel ,fg ,blacklist ,help");
+
+    // FG activity tracking starts automatically, no setup: chat
+    // counting needs the Message Content intent (declared above and
+    // in the Developer Portal — without it, message content arrives
+    // empty and nothing counts, so tracking fails safe); VC tracking
+    // needs Guild Voice States. If either is ever missing from the
+    // client's intents, say so once instead of tracking silently.
+    if (!readyClient.options.intents.has(GatewayIntentBits.MessageContent)) {
+      log("[wild] warning: Message Content intent is not enabled — chat tracking is off (VC tracking still works).");
+    }
+    if (!readyClient.options.intents.has(GatewayIntentBits.GuildVoiceStates)) {
+      log("[wild] warning: Guild Voice States intent is not enabled — VC tracking is off (chat tracking still works).");
+    }
+
+    // A restart mid-call must neither lose a VC session nor
+    // double-count it: reconcile open sessions (credit to the last
+    // heartbeat, reopen when still in VC), then start the 60-second
+    // heartbeat that keeps sessions honest. Best-effort; a failure
+    // here never blocks startup.
+    await tracker.reconcile(readyClient).catch(() => undefined);
+    tracker.startHeartbeat(readyClient);
+    log("FG activity tracking is on: chat + VC for FG-role holders (/fg top, /fg me).");
+
+    // FG voice channels: rotate guilds whose weekly rotation is due
+    // — once now (for overdue guilds) and once an hour after. The
+    // timestamp is persisted, so a Railway restart never resets the
+    // schedule; it just resumes the hourly check.
+    await rotateDueGuilds(readyClient, store, activity).catch(() => undefined);
+    const vcTimer = setInterval(() => {
+      void rotateDueGuilds(readyClient, store, activity).catch(() => undefined);
+    }, FG_VC_CHECK_INTERVAL_MS);
+    vcTimer.unref?.();
+    log("FG voice channels: weekly rotation checks hourly (/fg vc setup).");
 
     // Grants made while the bot was down (e.g. during a Railway
     // redeploy) never fire GuildAuditLogEntryCreate — sweep the last
@@ -174,7 +234,7 @@ async function main(): Promise<void> {
     }
     try {
       if (interaction.commandName === "fg") {
-        await handleFgCommand(interaction, store);
+        await handleFgCommand(interaction, store, activity);
       } else if (interaction.commandName === "help") {
         await handleHelpCommand(interaction, store);
       } else {
@@ -202,9 +262,13 @@ async function main(): Promise<void> {
     // Prefix commands: only non-bot messages in guilds. Unknown ","
     // commands are ignored silently (they may belong to Bleed).
     if (message.author.bot || !message.guild) return;
+    // FG activity tracking runs on every guild message, before the
+    // prefix check — only counted messages accrue, per the rules in
+    // activity.ts. It never throws and never blocks prefix handling.
+    await tracker.handleMessage(message, store);
     if (!message.content.startsWith(",")) return;
     try {
-      await handlePrefixMessage(message, store);
+      await handlePrefixMessage(message, store, activity);
     } catch (error) {
       log(`Prefix command failed: ${describeDiscordError(error)}`);
       await message.channel
@@ -235,6 +299,14 @@ async function main(): Promise<void> {
       });
     },
   );
+
+  client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+    // FG activity tracking: VC sessions open/close/move here. Never
+    // throws and never touches the guard path.
+    void tracker.handleVoiceState(oldState, newState, store).catch((error: unknown) => {
+      log(`[wild] activity voice tracking failed: ${describeDiscordError(error)}`);
+    });
+  });
 
   client.on(Events.Error, (error) => {
     log(`Discord connection error: ${describeDiscordError(error)}`);

@@ -142,7 +142,100 @@ export async function verifyExecutor(
   return fallback;
 }
 
-async function sendLog(
+/** Name of the webhook the bot's logs go out through, like Bleed's logs. */
+const LOG_WEBHOOK_NAME = "Wild Logs";
+
+interface LogWebhookLike {
+  name?: string | null;
+  owner?: { id?: string | null } | null;
+  send: (options: {
+    embeds: EmbedBuilder[];
+    allowedMentions: { parse: [] };
+  }) => Promise<unknown>;
+}
+
+/**
+ * Find or create the "Wild Logs" webhook in the log channel. Logs go
+ * out through the webhook, not as the bot itself, like Bleed's logs.
+ * The webhook is found by name among the channel's webhooks (and,
+ * when the bot's own id is known, only one owned by the bot is
+ * adopted); a missing one is created with the bot's avatar. Returns
+ * null when webhooks are unavailable at all — no Manage Webhooks
+ * permission, or a channel without them — and the caller then sends
+ * as the bot. Never throws.
+ */
+async function getLogWebhook(
+  channel: TextChannel,
+): Promise<LogWebhookLike | null> {
+  const fetchWebhooks = (
+    channel as unknown as { fetchWebhooks?: unknown }
+  ).fetchWebhooks;
+  if (typeof fetchWebhooks !== "function") return null;
+  let webhooks: unknown;
+  try {
+    webhooks = await (
+      fetchWebhooks as () => Promise<unknown>
+    ).call(channel);
+  } catch {
+    return null;
+  }
+  const list: LogWebhookLike[] = Array.isArray(webhooks)
+    ? (webhooks as LogWebhookLike[])
+    : typeof (webhooks as { values?: unknown }).values === "function"
+      ? [...(webhooks as Map<string, LogWebhookLike>).values()]
+      : [];
+  const botId =
+    (
+      channel as unknown as { client?: { user?: { id?: string } } }
+    ).client?.user?.id ?? null;
+  const existing =
+    list.find(
+      (hook) =>
+        hook.name === LOG_WEBHOOK_NAME &&
+        (!botId || hook.owner?.id === botId),
+    ) ??
+    list.find((hook) => botId !== null && hook.owner?.id === botId);
+  if (existing) return existing;
+  const createWebhook = (
+    channel as unknown as { createWebhook?: unknown }
+  ).createWebhook;
+  if (typeof createWebhook !== "function") return null;
+  const avatar =
+    typeof (
+      channel as unknown as {
+        client?: { user?: { displayAvatarURL?: unknown } };
+      }
+    ).client?.user?.displayAvatarURL === "function"
+      ? (
+          channel as unknown as {
+            client: { user: { displayAvatarURL: () => string } };
+          }
+        ).client.user.displayAvatarURL()
+      : undefined;
+  const create = createWebhook as (options: {
+    name: string;
+    avatar?: string;
+  }) => Promise<unknown>;
+  try {
+    const created = await create.call(
+      channel,
+      avatar ? { name: LOG_WEBHOOK_NAME, avatar } : { name: LOG_WEBHOOK_NAME },
+    );
+    return created as LogWebhookLike;
+  } catch {
+    // The avatar URL may not be accepted — retry without it.
+    try {
+      const created = await create.call(channel, {
+        name: LOG_WEBHOOK_NAME,
+      });
+      return created as LogWebhookLike;
+    } catch {
+      return null;
+    }
+  }
+}
+
+export async function sendLog(
   guild: Guild,
   settings: GuildSettings,
   embed: EmbedBuilder,
@@ -150,12 +243,31 @@ async function sendLog(
   if (!settings.logChannelId) return;
   const channel = await guild.channels.fetch(settings.logChannelId).catch(() => null);
   if (!channel?.isTextBased() || !("send" in channel)) return;
+  const textChannel = channel as TextChannel;
+
+  // Logs go out through the "Wild Logs" webhook, not as the bot
+  // itself. If webhooks are unavailable, or the webhook send fails,
+  // the log is sent as the bot instead — a log is never lost because
+  // the webhook failed.
+  const webhook = await getLogWebhook(textChannel);
+  if (webhook) {
+    const sent = await webhook
+      .send({ embeds: [embed], allowedMentions: { parse: [] } })
+      .catch((error) => {
+        console.error(
+          "[wild] failed to send log via webhook:",
+          describeDiscordError(error),
+        );
+        return null;
+      });
+    if (sent !== null) return;
+  }
 
   // A failed alert send must not vanish silently: the log channel is
   // the bot's only record of reverts, so log the failure where the
   // operator will see it. (DM-send swallows elsewhere are different:
   // closed DMs fail routinely and are expected.)
-  await (channel as TextChannel)
+  await textChannel
     .send({ embeds: [embed], allowedMentions: { parse: [] } })
     .catch((error) => {
       console.error(
@@ -168,7 +280,8 @@ async function sendLog(
 /**
  * Parse the human who asked another bot to assign a role, from the
  * audit entry's reason. Bleed passes a reason like "added role by
- * weak3" when it adds a role via the API, and Greed passes one like
+ * weak3" for one role, and "added role(s) by weak3" when several
+ * roles are added at once, and Greed passes one like
  * "Role update by 1umk (763299524789141525)" — username, plus the
  * user ID in parentheses. Discord stores the reason on the audit
  * entry. The ID, when present, is authoritative: usernames can change
@@ -194,8 +307,9 @@ export function parseAuditReasonRequester(
 ): AuditReasonRequester | null {
   if (!reason) return null;
   // Greed first: "Role update by <name> (<id>)" — the ID in
-  // parentheses is authoritative, the name is the fallback.
-  const greed = /role update by\s+([^\s,;()]+)(?:\s*\(\s*(\d{17,19})\s*\))?/i.exec(
+  // parentheses is authoritative, the name is the fallback. Tolerate
+  // a plural "(s)" in case several roles are updated at once.
+  const greed = /role updates?(?:\(s\))?\s+by\s+([^\s,;()]+)(?:\s*\(\s*(\d{17,19})\s*\))?/i.exec(
     reason,
   );
   if (greed) {
@@ -207,9 +321,10 @@ export function parseAuditReasonRequester(
       matched: greed[0],
     };
   }
-  // Bleed: "added role by <token>" — a bare 17–19 digit token is a
-  // user ID, anything else is a username.
-  const bleed = /added role by\s+([^\s,;]+)/i.exec(reason);
+  // Bleed: "added role by <token>" for one role, "added role(s) by
+  // <token>" when several roles are added at once — a bare 17–19
+  // digit token is a user ID, anything else is a username.
+  const bleed = /added roles?(?:\(s\))?\s+by\s+([^\s,;]+)/i.exec(reason);
   if (!bleed) return null;
   const token = bleed[1];
   if (/^\d{17,19}$/.test(token)) {

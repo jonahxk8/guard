@@ -55,6 +55,10 @@ const HOLDER: HelpContext = {
   caps: deriveCaps({ holdsFgRole: true, listedSharer: true }),
   mode: "slash",
 };
+const HOLDER_PREFIX: HelpContext = {
+  caps: deriveCaps({ holdsFgRole: true, listedSharer: true }),
+  mode: "prefix",
+};
 const SHARER: HelpContext = {
   caps: deriveCaps({ listedSharer: true }),
   mode: "slash",
@@ -113,6 +117,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     blacklist: {},
     logChannelId: null,
     enforcementEnabled: true,
+    fgVcChannels: {},
+    fgVcCategoryId: null,
+    fgVcEnabled: false,
+    fgVcLastRotationMs: null,
+    fgMains: {},
     ...partial,
   };
 }
@@ -179,7 +188,7 @@ test("main help page lists the 3 categories as fields, with category buttons", (
     ["Guard", "FG", "Blacklist"],
   );
   assert.match(result.page.fields[0].value, /Protect roles/);
-  assert.match(result.page.fields[1].value, /15 commands/);
+  assert.match(result.page.fields[1].value, /21 commands/);
   assert.match(result.page.description ?? "", /\/help <command>/);
   assert.deepEqual(
     result.page.buttons.map((button) => button.label),
@@ -233,13 +242,19 @@ test("/help fg page 2 has drop, members, list, cleanup, share, and auth, and Pre
   );
 });
 
-test("/help fg page 3 has auth list only, and a Prev button", () => {
+test("/help fg page 3 has auth list, top, me, main, and the vc commands, and a Prev button", () => {
   const result = resolveHelpTarget("category:fg:3");
   assert.equal(result.kind, "embed");
   if (result.kind !== "embed") return;
   assert.equal(result.page.title, "Help - FG (3/3)");
-  assert.equal(result.page.fields.length, 1);
+  assert.equal(result.page.fields.length, 7);
   assert.equal(result.page.fields[0].name, "`/fg auth list [@role]`");
+  assert.equal(result.page.fields[1].name, "`/fg top`");
+  assert.equal(result.page.fields[2].name, "`/fg me [@user]`");
+  assert.equal(result.page.fields[3].name, "`/fg main <name>`");
+  assert.equal(result.page.fields[4].name, "`/fg vc setup [#category]`");
+  assert.equal(result.page.fields[5].name, "`/fg vc rotate`");
+  assert.equal(result.page.fields[6].name, "`/fg vc off`");
   assert.deepEqual(
     result.page.buttons.map((button) => button.label),
     ["Prev", "Back"],
@@ -316,7 +331,9 @@ test("/help with an unknown topic errors with a pointer to /help", async () => {
   assert.doesNotMatch(embedText(replies[0]), /\|/);
 });
 
-test("normal user main help shows FG only, with the no-FG-role note", () => {
+test("normal user main help shows FG only, with the activity commands", () => {
+  // A plain member can use /fg top and /fg me (everyone gate), so the
+  // FG field carries the command count now, not the no-FG-role note.
   const result = resolveHelpTopic(null, NORMAL);
   assert.equal(result.kind, "embed");
   if (result.kind !== "embed") return;
@@ -324,7 +341,7 @@ test("normal user main help shows FG only, with the no-FG-role note", () => {
     result.page.fields.map((field) => field.name),
     ["FG"],
   );
-  assert.equal(result.page.fields[0].value, NO_FG_ROLE_NOTE);
+  assert.match(result.page.fields[0].value, /2 commands/);
   assert.match(result.page.description ?? "", /\/help <command>/);
   assert.deepEqual(
     result.page.buttons.map((button) => button.label),
@@ -334,13 +351,15 @@ test("normal user main help shows FG only, with the no-FG-role note", () => {
   assert.doesNotMatch(fieldTextFromPage(result.page), /Who:/);
 });
 
-test("normal user FG page shows the note and no commands", () => {
+test("normal user FG page shows top and me only", () => {
   const result = resolveHelpTopic("fg", NORMAL);
   assert.equal(result.kind, "embed");
   if (result.kind !== "embed") return;
   assert.equal(result.page.title, "Help - FG");
-  assert.equal(result.page.fields.length, 0);
-  assert.equal(result.page.description, NO_FG_ROLE_NOTE);
+  assert.equal(result.page.fields.length, 2);
+  assert.equal(result.page.fields[0].name, "`/fg top`");
+  assert.equal(result.page.fields[1].name, "`/fg me [@user]`");
+  assert.equal(result.page.description, "Personal FG roles");
   assert.deepEqual(
     result.page.buttons.map((button) => button.label),
     ["Back"],
@@ -382,7 +401,8 @@ test("personas see exactly the FG commands they can use", () => {
     return fields;
   };
   // Server owner: everything except rename/icon/remove/drop (needs to
-  // hold a role). Holders is visible: owners can share.
+  // hold a role). Holders is visible: owners can share. Everyone also
+  // sees the activity commands (top, me).
   assert.deepEqual(seen(OWNER), [
     "`/fg base @role`",
     "`/fg color <color> [second_color]`",
@@ -395,6 +415,11 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
+    "`/fg top`",
+    "`/fg me [@user]`",
+    "`/fg vc setup [#category]`",
+    "`/fg vc rotate`",
+    "`/fg vc off`",
   ]);
   // Staff admin (not whitelisted, owns no FG role): like the owner for
   // FG — creation, sharing, and auth included — except rename/icon/remove
@@ -411,6 +436,11 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
+    "`/fg top`",
+    "`/fg me [@user]`",
+    "`/fg vc setup [#category]`",
+    "`/fg vc rotate`",
+    "`/fg vc off`",
   ]);
   // Whitelisted staff: creation, listing, sharing, and auth.
   assert.deepEqual(seen(WHITELISTED), [
@@ -423,6 +453,8 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
+    "`/fg top`",
+    "`/fg me [@user]`",
   ]);
   // FG owner: their own role, sharing, and auth — nothing admin-only.
   assert.deepEqual(seen(FG_OWNER), [
@@ -436,6 +468,9 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
+    "`/fg top`",
+    "`/fg me [@user]`",
+    "`/fg main <name>`",
   ]);
   // Assigned holder and authed sharer (no role of their own): the
   // holder can also drop the role they hold; both can view members,
@@ -444,10 +479,13 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg drop`",
     "`/fg members`",
     "`/fg share @member`",
+    "`/fg top`",
+    "`/fg me [@user]`",
+    "`/fg main <name>`",
   ]);
-  assert.deepEqual(seen(SHARER), ["`/fg members`", "`/fg share @member`"]);
-  // Plain member: nothing.
-  assert.deepEqual(seen(NORMAL), []);
+  assert.deepEqual(seen(SHARER), ["`/fg members`", "`/fg share @member`", "`/fg top`", "`/fg me [@user]`"]);
+  // Plain member: only the activity commands.
+  assert.deepEqual(seen(NORMAL), ["`/fg top`", "`/fg me [@user]`"]);
 });
 
 test("personas see the right categories on the main page", () => {
@@ -469,12 +507,12 @@ test("personas see the right categories on the main page", () => {
   const fgOwnerMain = resolveHelpTopic(null, FG_OWNER);
   assert.equal(fgOwnerMain.kind, "embed");
   if (fgOwnerMain.kind === "embed") {
-    assert.match(fgOwnerMain.page.fields[0]?.value ?? "", /10 commands/);
+    assert.match(fgOwnerMain.page.fields[0]?.value ?? "", /13 commands/);
   }
   const holderMain = resolveHelpTopic(null, HOLDER);
   assert.equal(holderMain.kind, "embed");
   if (holderMain.kind === "embed") {
-    assert.match(holderMain.page.fields[0]?.value ?? "", /3 commands/);
+    assert.match(holderMain.page.fields[0]?.value ?? "", /6 commands/);
   }
 });
 
@@ -513,24 +551,60 @@ test("normal prefix user sees FG only, with prefix syntax", () => {
   const fg = resolveHelpTopic("fg", NORMAL_PREFIX);
   assert.equal(fg.kind, "embed");
   if (fg.kind === "embed") {
-    assert.equal(fg.page.fields.length, 0);
-    assert.equal(fg.page.description, NO_FG_ROLE_NOTE);
+    // The activity commands are open to everyone, prefix form.
+    assert.equal(fg.page.fields.length, 2);
+    assert.equal(fg.page.fields[0].name, "`,fg top`");
+    assert.equal(fg.page.fields[1].name, "`,fg me [@user]`");
+    assert.equal(fg.page.description, "Personal FG roles");
   }
 });
 
-test("single-word help topics resolve for fg add, fg list, fg drop, and fg members", () => {
+test("single-word help topics resolve for fg add, fg list, fg drop, fg members, fg top, fg me, fg main, and fg vc setup", () => {
   // /help add and /help list used to fall through to "No help for ..."
   // because FG_SINGLE_WORDS had no entries for them.
-  for (const topic of ["add", "list", "drop", "members"]) {
+  for (const topic of ["add", "list", "drop", "members", "top", "me", "main"]) {
     const result = resolveHelpTopic(topic);
     assert.equal(result.kind, "embed", topic);
     if (result.kind !== "embed") continue;
     assert.match(result.page.title, new RegExp(`fg ${topic}`, "i"));
   }
-  for (const topic of ["fg add", "fg list", "fg drop", "fg members"]) {
+  const vc = resolveHelpTopic("vc");
+  assert.equal(vc.kind, "embed", "vc");
+  if (vc.kind === "embed") {
+    assert.match(vc.page.title, /fg vc setup/i);
+  }
+  for (const topic of ["fg add", "fg list", "fg drop", "fg members", "fg top", "fg me", "fg main", "fg vc setup", "fg vc rotate", "fg vc off"]) {
     const result = resolveHelpTopic(topic);
     assert.equal(result.kind, "embed", topic);
   }
+});
+
+test("/help fg main shows slash syntax in slash mode and ,main in prefix mode", async () => {
+  // The single-command page shows the syntax for the current mode.
+  const slash = resolveHelpTopic("fg main");
+  assert.equal(slash.kind, "embed");
+  if (slash.kind !== "embed") return;
+  const slashText = fieldTextFromPage(slash.page);
+  assert.match(slashText, /\/fg main <name>/);
+  assert.match(slashText, /Switch your main FG role/);
+  assert.doesNotMatch(slashText, /,main/);
+
+  const prefix = resolveHelpTopic("fg main", FULL_PREFIX);
+  assert.equal(prefix.kind, "embed");
+  if (prefix.kind !== "embed") return;
+  const prefixText = fieldTextFromPage(prefix.page);
+  assert.match(prefixText, /,main <name>/);
+  assert.match(prefixText, /,main My Role/);
+  assert.doesNotMatch(prefixText, /\/fg main/);
+});
+
+test("prefix help for a holder shows ,main with prefix syntax", () => {
+  const result = resolveHelpTopic("fg", HOLDER_PREFIX);
+  assert.equal(result.kind, "embed");
+  if (result.kind !== "embed") return;
+  const names = result.page.fields.map((field) => field.name);
+  assert.ok(names.includes("`,main <name>`"));
+  assert.doesNotMatch(fieldTextFromPage(result.page), /\/fg main/);
 });
 
 test("isHelpPrivileged: owner, staff admin, and whitelisted pass; Discord Administrator and normal fail", () => {
@@ -755,8 +829,8 @@ test("no help page, category, or entry contains an emoji or a usage wall", () =>
   }
 });
 
-// Admin help is the server owner or a holder of one of the six staff
-// admin roles. Discord permissions grant NOTHING in help — not even
+// Admin help is the server owner or a holder of the staff admin
+// role. Discord permissions grant NOTHING in help — not even
 // Manage Server: a member with the Discord Administrator permission
 // (or Manage Server) who is not the owner, holds no staff admin role,
 // and is not whitelisted sees exactly what a plain member sees.
@@ -829,7 +903,7 @@ test("holdsFgRole follows fgRoles, not fgRoleOwners", () => {
   }
 });
 
-test("computeHelpCapabilities: each of the six staff admin roles grants admin help", () => {
+test("computeHelpCapabilities: the staff admin role grants admin help", () => {
   for (const roleId of ADMIN_ROLE_IDS) {
     const caps = computeHelpCapabilities(
       helpMember([roleId]),
@@ -913,7 +987,7 @@ test("a Discord-Admin-only member's help is identical to a plain member's help",
       );
     }
     // No admin FG commands anywhere: no fg base, no fg cleanup, no
-    // fg list — just the FG category with the no-FG-role note.
+    // fg list — just the FG category with the activity commands.
     const main = resolveHelpTopic(null, { caps: adminCaps, mode });
     assert.equal(main.kind, "embed");
     if (main.kind === "embed") {
@@ -921,7 +995,7 @@ test("a Discord-Admin-only member's help is identical to a plain member's help",
         main.page.fields.map((field) => field.name),
         ["FG"],
       );
-      assert.equal(main.page.fields[0]?.value, NO_FG_ROLE_NOTE);
+      assert.match(main.page.fields[0]?.value ?? "", /2 commands/);
       assert.doesNotMatch(fieldTextFromPage(main.page), /fg base/i);
       assert.doesNotMatch(fieldTextFromPage(main.page), /fg cleanup/i);
       assert.doesNotMatch(fieldTextFromPage(main.page), /fg list/i);
@@ -930,7 +1004,7 @@ test("a Discord-Admin-only member's help is identical to a plain member's help",
     const fg = resolveHelpTopic("fg", { caps: adminCaps, mode });
     assert.equal(fg.kind, "embed");
     if (fg.kind === "embed") {
-      assert.equal(fg.page.description, NO_FG_ROLE_NOTE);
+      assert.equal(fg.page.description, "Personal FG roles");
       assert.doesNotMatch(fieldTextFromPage(fg.page), /fg base/i);
       assert.doesNotMatch(fieldTextFromPage(fg.page), /fg cleanup/i);
       assert.doesNotMatch(fieldTextFromPage(fg.page), /fg list/i);

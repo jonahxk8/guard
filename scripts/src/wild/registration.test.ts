@@ -131,15 +131,24 @@ test("slash registration has no stale subcommands", () => {
     "drop",
     "icon",
     "list",
+    "main",
+    "me",
     "members",
     "remove",
     "rename",
     "share",
+    "top",
+    "vc",
   ]);
   assert.deepEqual(subcommandGroupNames(fgCommand, "auth"), [
     "add",
     "remove",
     "list",
+  ]);
+  assert.deepEqual(subcommandGroupNames(fgCommand, "vc"), [
+    "setup",
+    "rotate",
+    "off",
   ]);
   assert.deepEqual(subcommandNames(blacklistCommand), [
     "add",
@@ -149,6 +158,7 @@ test("slash registration has no stale subcommands", () => {
   const allSubcommands = [
     ...subcommandNames(fgCommand),
     ...subcommandGroupNames(fgCommand, "auth"),
+    ...subcommandGroupNames(fgCommand, "vc"),
     ...subcommandNames(blacklistCommand),
   ];
   for (const name of allSubcommands) {
@@ -197,10 +207,19 @@ test("slash registration has the expected options", () => {
   // /fg drop and /fg members take no arguments.
   assert.deepEqual(optionNames(fgCommand, "drop"), []);
   assert.deepEqual(optionNames(fgCommand, "members"), []);
+  // /fg top takes no arguments; /fg me takes an optional @member
+  // (no argument means your own card).
+  assert.deepEqual(optionNames(fgCommand, "top"), []);
+  assert.deepEqual(optionNames(fgCommand, "me"), ["member"]);
   // /fg auth add/remove take only @member: the bot works out which FG
   // role from the caller, like /fg share. /fg auth list takes an
   // optional @role and auto-detects when it is omitted.
   assert.deepEqual(groupOptionNames(fgCommand, "auth", "add"), ["member"]);
   assert.deepEqual(groupOptionNames(fgCommand, "auth", "remove"), ["member"]);
   assert.deepEqual(groupOptionNames(fgCommand, "auth", "list"), ["role"]);
+  // /fg vc setup takes an optional category (none means create
+  // "FG VCs"); /fg vc rotate and /fg vc off take no arguments.
+  assert.deepEqual(groupOptionNames(fgCommand, "vc", "setup"), ["category"]);
+  assert.deepEqual(groupOptionNames(fgCommand, "vc", "rotate"), []);
+  assert.deepEqual(groupOptionNames(fgCommand, "vc", "off"), []);
 });

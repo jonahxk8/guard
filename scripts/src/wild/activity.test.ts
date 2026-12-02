@@ -1,0 +1,984 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join as joinPath } from "node:path";
+import { Client, Message, VoiceState } from "discord.js";
+import { ConfigStore, GuildSettings } from "./config-store.js";
+import {
+  ActivityStore,
+  ActivityTracker,
+  formatVcDuration,
+  pointsFor,
+  rangeDates,
+  utcDateString,
+} from "./activity.js";
+
+const GUILD_ID = "111111111111111111";
+const FG_ROLE_ID = "555555555555555555";
+const FG_ROLE_2_ID = "666666666666666666";
+const MEMBER_ID = "222222222222222222";
+const OTHER_ID = "333333333333333333";
+const BOT_ID = "444444444444444444";
+const VC_CHANNEL_ID = "777777777777777777";
+const VC_CHANNEL_2_ID = "888888888888888888";
+const AFK_CHANNEL_ID = "999999999999999999";
+
+const DAY_MS = 24 * 60 * 60 * 1_000;
+/** Noon UTC, 2026-12-01 — a fixed clock for the tests. */
+const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
+  return {
+    protectedRoleIds: [],
+    allowedUserIds: [],
+    allowedRoleIds: [],
+    fgStaffUserIds: [],
+    fgStaffRoleIds: [],
+    fgRoles: {
+      [FG_ROLE_ID]: {
+        assignUserIds: [],
+        assignRoleIds: [],
+        shareUserIds: [],
+        shareRoleIds: [],
+      },
+    },
+    fgBaseRoleId: null,
+    fgRoleSharers: {},
+    fgRoleOwners: {},
+    blacklist: {},
+    logChannelId: null,
+    enforcementEnabled: true,
+    fgVcChannels: {},
+    fgVcCategoryId: null,
+    fgVcEnabled: false,
+    fgVcLastRotationMs: null,
+    fgMains: {},
+    ...partial,
+  };
+}
+
+function fakeSettingsStore(settings: GuildSettings): ConfigStore {
+  return { get: () => settings } as unknown as ConfigStore;
+}
+
+function makeMember(
+  id: string,
+  roleIds: string[],
+  bot = false,
+): {
+  id: string;
+  user: { id: string; bot: boolean; username: string };
+  displayName: string;
+  roles: { cache: { has: (roleId: string) => boolean } };
+  setRoles: (roleIds: string[]) => void;
+} {
+  let held = new Set(roleIds);
+  return {
+    id,
+    user: {
+      id,
+      bot,
+      username: id === MEMBER_ID ? "Alex" : id === OTHER_ID ? "Sam" : "Bot",
+    },
+    displayName: id === MEMBER_ID ? "Alex" : id === OTHER_ID ? "Sam" : "Bot",
+    roles: { cache: { has: (roleId: string) => held.has(roleId) } },
+    setRoles: (next: string[]) => {
+      held = new Set(next);
+    },
+  };
+}
+
+function makeMessage(options: {
+  id?: string;
+  authorId?: string;
+  bot?: boolean;
+  content?: string;
+  member?: unknown;
+  guild?: unknown;
+  textBased?: boolean;
+}): Message {
+  return {
+    id: options.id ?? `msg-${Math.random().toString(36).slice(2)}`,
+    author: {
+      id: options.authorId ?? MEMBER_ID,
+      bot: options.bot ?? false,
+    },
+    guild: options.guild === undefined ? { id: GUILD_ID } : options.guild,
+    channel: {
+      isTextBased: () => options.textBased ?? true,
+    },
+    content: options.content ?? "hello there",
+    member: options.member ?? makeMember(options.authorId ?? MEMBER_ID, [FG_ROLE_ID]),
+  } as unknown as Message;
+}
+
+interface VoiceSetup {
+  guild: Record<string, unknown>;
+  channel: { id: string; members: Map<string, unknown> };
+  channel2: { id: string; members: Map<string, unknown> };
+  afk: { id: string; members: Map<string, unknown> };
+  voiceStates: Map<string, Record<string, unknown>>;
+  members: Map<string, ReturnType<typeof makeMember>>;
+  memberFor: (id: string, roleIds?: string[], bot?: boolean) => ReturnType<typeof makeMember>;
+  /** Join a channel: updates the fake caches, returns old/new states. */
+  join: (
+    memberId: string,
+    channel: { id: string; members: Map<string, unknown> },
+    overrides?: { mute?: boolean; deaf?: boolean; bot?: boolean; roleIds?: string[] },
+  ) => { oldState: VoiceState; newState: VoiceState };
+  /** Leave voice entirely. */
+  leave: (memberId: string) => { oldState: VoiceState; newState: VoiceState };
+  /** Toggle mute/deaf in place. */
+  setMuted: (
+    memberId: string,
+    overrides: { mute?: boolean; deaf?: boolean },
+  ) => { oldState: VoiceState; newState: VoiceState };
+}
+
+function makeVoiceSetup(afkChannelId: string | null = AFK_CHANNEL_ID): VoiceSetup {
+  const channel = { id: VC_CHANNEL_ID, members: new Map<string, unknown>() };
+  const channel2 = { id: VC_CHANNEL_2_ID, members: new Map<string, unknown>() };
+  const afk = { id: AFK_CHANNEL_ID, members: new Map<string, unknown>() };
+  const channels = new Map<string, unknown>([
+    [VC_CHANNEL_ID, channel],
+    [VC_CHANNEL_2_ID, channel2],
+    [AFK_CHANNEL_ID, afk],
+  ]);
+  const voiceStates = new Map<string, Record<string, unknown>>();
+  const members = new Map<string, ReturnType<typeof makeMember>>();
+  const guild = {
+    id: GUILD_ID,
+    afkChannelId,
+    voiceStates: { cache: voiceStates },
+    members: {
+      cache: members,
+      fetch: async (arg: { user?: string } | string) => {
+        const id = typeof arg === "string" ? arg : (arg.user ?? "");
+        return members.get(id) ?? null;
+      },
+    },
+    channels: { cache: channels },
+  };
+  const memberFor = (id: string, roleIds: string[] = [FG_ROLE_ID], bot = false) => {
+    if (!members.has(id)) members.set(id, makeMember(id, roleIds, bot));
+    return members.get(id)!;
+  };
+  const makeState = (
+    member: ReturnType<typeof makeMember>,
+    chan: { id: string; members: Map<string, unknown> } | null,
+    overrides: { mute?: boolean; deaf?: boolean } = {},
+  ): Record<string, unknown> => ({
+    id: member.id,
+    guild,
+    member,
+    channelId: chan?.id ?? null,
+    channel: chan,
+    mute: overrides.mute ?? false,
+    deaf: overrides.deaf ?? false,
+  });
+  const join = (
+    memberId: string,
+    chan: { id: string; members: Map<string, unknown> },
+    overrides: { mute?: boolean; deaf?: boolean; bot?: boolean; roleIds?: string[] } = {},
+  ) => {
+    const member = memberFor(memberId, overrides.roleIds ?? [FG_ROLE_ID], overrides.bot ?? false);
+    const oldChannelId = voiceStates.get(memberId)?.channelId as string | null;
+    const oldChannel = oldChannelId
+      ? (channels.get(oldChannelId) as { id: string; members: Map<string, unknown> })
+      : null;
+    const oldState = makeState(member, oldChannel, {
+      mute: (voiceStates.get(memberId)?.mute as boolean | undefined) ?? false,
+      deaf: (voiceStates.get(memberId)?.deaf as boolean | undefined) ?? false,
+    });
+    if (oldChannel) oldChannel.members.delete(memberId);
+    chan.members.set(memberId, member);
+    const newState = makeState(member, chan, overrides);
+    voiceStates.set(memberId, newState);
+    return {
+      oldState: oldState as unknown as VoiceState,
+      newState: newState as unknown as VoiceState,
+    };
+  };
+  const leave = (memberId: string) => {
+    const member = memberFor(memberId);
+    const oldChannelId = voiceStates.get(memberId)?.channelId as string | null;
+    const oldChannel = oldChannelId
+      ? (channels.get(oldChannelId) as { id: string; members: Map<string, unknown> })
+      : null;
+    const oldState = makeState(member, oldChannel, {
+      mute: (voiceStates.get(memberId)?.mute as boolean | undefined) ?? false,
+      deaf: (voiceStates.get(memberId)?.deaf as boolean | undefined) ?? false,
+    });
+    if (oldChannel) oldChannel.members.delete(memberId);
+    voiceStates.delete(memberId);
+    return {
+      oldState: oldState as unknown as VoiceState,
+      newState: makeState(member, null) as unknown as VoiceState,
+    };
+  };
+  const setMuted = (
+    memberId: string,
+    overrides: { mute?: boolean; deaf?: boolean },
+  ) => {
+    const member = memberFor(memberId);
+    const channelId = voiceStates.get(memberId)?.channelId as string | null;
+    const chan = channelId
+      ? (channels.get(channelId) as { id: string; members: Map<string, unknown> })
+      : null;
+    const oldState = makeState(member, chan, {
+      mute: (voiceStates.get(memberId)?.mute as boolean | undefined) ?? false,
+      deaf: (voiceStates.get(memberId)?.deaf as boolean | undefined) ?? false,
+    });
+    const newState = makeState(member, chan, overrides);
+    voiceStates.set(memberId, newState);
+    return {
+      oldState: oldState as unknown as VoiceState,
+      newState: newState as unknown as VoiceState,
+    };
+  };
+  return {
+    guild,
+    channel,
+    channel2,
+    afk,
+    voiceStates,
+    members,
+    memberFor,
+    join,
+    leave,
+    setMuted,
+  };
+}
+
+function fakeClient(guilds: Array<Record<string, unknown>>): Client {
+  return {
+    guilds: { cache: new Map(guilds.map((guild) => [guild.id as string, guild])) },
+  } as unknown as Client;
+}
+
+// ---------------------------------------------------------------------------
+// Scoring and date helpers
+// ---------------------------------------------------------------------------
+
+test("pointsFor: 1 message = 1 pt, 1 VC minute = 2 pts, whole minutes only", () => {
+  assert.equal(pointsFor(5, 150), 9);
+  assert.equal(pointsFor(0, 59), 0);
+  assert.equal(pointsFor(0, 60), 2);
+  assert.equal(pointsFor(3, 0), 3);
+});
+
+test("formatVcDuration renders minutes and hours", () => {
+  assert.equal(formatVcDuration(0), "0 min");
+  assert.equal(formatVcDuration(45 * 60), "45 min");
+  assert.equal(formatVcDuration(60 * 60), "1h");
+  assert.equal(formatVcDuration(130 * 60), "2h 10m");
+});
+
+test("rangeDates covers today plus the previous days", () => {
+  assert.deepEqual(rangeDates(T0, 1), [utcDateString(T0)]);
+  assert.deepEqual(rangeDates(T0, 3), [
+    utcDateString(T0 - 2 * DAY_MS),
+    utcDateString(T0 - DAY_MS),
+    utcDateString(T0),
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// Store: counting, dedupe, day splits, ranking
+// ---------------------------------------------------------------------------
+
+test("recordMessage counts once and dedupes by message id", () => {
+  const store = new ActivityStore(null);
+  assert.equal(store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "m1"), true);
+  assert.equal(store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "m1"), false);
+  assert.equal(store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "m2"), true);
+  const totals = store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID);
+  assert.deepEqual(totals, { messages: 2, vcSeconds: 0, points: 2 });
+});
+
+test("seen message ids are capped, oldest dropped first", () => {
+  const store = new ActivityStore(null);
+  for (let i = 0; i < 5005; i++) {
+    store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, `m${i}`);
+  }
+  // m0..m4 were pushed out; they count again.
+  assert.equal(store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "m0"), true);
+  // m5004 is still remembered; it does not count again.
+  assert.equal(store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "m5004"), false);
+});
+
+test("creditVc splits a session across midnight into both days", () => {
+  const store = new ActivityStore(null);
+  const start = Date.UTC(2026, 11, 1, 23, 59, 0);
+  const end = Date.UTC(2026, 11, 2, 0, 1, 0);
+  store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, start, end);
+  assert.deepEqual(
+    store.getUserRangeStats(GUILD_ID, FG_ROLE_ID, MEMBER_ID, ["2026-12-01"]),
+    { messages: 0, vcSeconds: 60 },
+  );
+  assert.deepEqual(
+    store.getUserRangeStats(GUILD_ID, FG_ROLE_ID, MEMBER_ID, ["2026-12-02"]),
+    { messages: 0, vcSeconds: 60 },
+  );
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 120);
+});
+
+test("creditVc drops a sub-second remainder and ignores an empty range", () => {
+  const store = new ActivityStore(null);
+  store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, T0 + 1500);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 1);
+  store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, T0);
+  store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0 + 1000, T0);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 1);
+});
+
+test("ranges: today, last 7 days, last 30 days", () => {
+  const store = new ActivityStore(null);
+  const seed = (daysAgo: number, messages: number) => {
+    for (let i = 0; i < messages; i++) {
+      store.recordMessage(
+        GUILD_ID,
+        FG_ROLE_ID,
+        MEMBER_ID,
+        T0 - daysAgo * DAY_MS,
+        `m-${daysAgo}-${i}`,
+      );
+    }
+  };
+  seed(0, 2);
+  seed(5, 3);
+  seed(20, 4);
+  seed(40, 5);
+  assert.deepEqual(
+    store.getUserRangeStats(GUILD_ID, FG_ROLE_ID, MEMBER_ID, rangeDates(T0, 1)),
+    { messages: 2, vcSeconds: 0 },
+  );
+  assert.deepEqual(
+    store.getUserRangeStats(GUILD_ID, FG_ROLE_ID, MEMBER_ID, rangeDates(T0, 7)),
+    { messages: 5, vcSeconds: 0 },
+  );
+  assert.deepEqual(
+    store.getUserRangeStats(GUILD_ID, FG_ROLE_ID, MEMBER_ID, rangeDates(T0, 30)),
+    { messages: 9, vcSeconds: 0 },
+  );
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 14);
+});
+
+test("getTopCrews orders by points, breaks ties on messages, caps at 10", () => {
+  const store = new ActivityStore(null);
+  // Role ids as strings, not arithmetic: 6e17 + i collapses in float64
+  // (integers that big are not exact) and several roles would merge.
+  const roleIdFor = (i: number) => `6000000000000000${String(i).padStart(2, "0")}`;
+  for (let i = 0; i < 12; i++) {
+    const roleId = roleIdFor(i);
+    // Role i gets i messages; even roles also get 60 VC seconds (2 pts).
+    for (let m = 0; m < i; m++) {
+      store.recordMessage(GUILD_ID, roleId, MEMBER_ID, T0, `top-${i}-${m}`);
+    }
+    if (i % 2 === 0) {
+      store.creditVc(GUILD_ID, roleId, MEMBER_ID, T0, T0 + 60_000);
+    }
+  }
+  const top = store.getTopCrews(
+    GUILD_ID,
+    Array.from({ length: 12 }, (_, i) => roleIdFor(i)),
+    10,
+  );
+  assert.equal(top.length, 10);
+  // Role 10 leads: 10 messages + 60 VC seconds (2 pts) = 12 points.
+  // Role 11 is next with 11 messages and no VC time.
+  assert.equal(top[0].points, 12);
+  assert.equal(top[0].roleId, "600000000000000010");
+  assert.equal(top[1].points, 11);
+  assert.equal(top[1].roleId, "600000000000000011");
+  for (let i = 1; i < top.length; i++) {
+    assert.ok(top[i - 1].points >= top[i].points);
+  }
+  // Empty crews never appear.
+  assert.deepEqual(store.getTopCrews(GUILD_ID, [FG_ROLE_ID], 10), []);
+});
+
+test("getTopCrewsInRange counts only the given dates", () => {
+  const store = new ActivityStore(null);
+  // 50 messages 10 days ago (outside any 7-day window), 3 messages
+  // 3 days ago, 1 message today.
+  for (let i = 0; i < 50; i++) {
+    store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0 - 10 * DAY_MS, `old-${i}`);
+  }
+  for (let i = 0; i < 3; i++) {
+    store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0 - 3 * DAY_MS, `week-${i}`);
+  }
+  store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "today-0");
+  const week = store.getTopCrewsInRange(
+    GUILD_ID,
+    [FG_ROLE_ID],
+    10,
+    rangeDates(T0, 7),
+  );
+  assert.equal(week.length, 1);
+  assert.equal(week[0].messages, 4);
+  assert.equal(week[0].points, 4);
+  // A 1-day window sees only today's message.
+  const today = store.getTopCrewsInRange(
+    GUILD_ID,
+    [FG_ROLE_ID],
+    10,
+    rangeDates(T0, 1),
+  );
+  assert.equal(today[0].messages, 1);
+  // A window with no activity in it returns nothing.
+  assert.deepEqual(
+    store.getTopCrewsInRange(GUILD_ID, [FG_ROLE_ID], 10, rangeDates(T0 - 20 * DAY_MS, 7)),
+    [],
+  );
+});
+
+test("getCrewRank shares ranks on ties and is null with no activity", () => {
+  const store = new ActivityStore(null);
+  const seed = (userId: string, messages: number) => {
+    for (let i = 0; i < messages; i++) {
+      store.recordMessage(GUILD_ID, FG_ROLE_ID, userId, T0, `rank-${userId}-${i}`);
+    }
+  };
+  seed(MEMBER_ID, 10);
+  seed(OTHER_ID, 10);
+  seed("555555555555555551", 5);
+  assert.deepEqual(store.getCrewRank(GUILD_ID, FG_ROLE_ID, MEMBER_ID), {
+    rank: 1,
+    of: 3,
+  });
+  assert.deepEqual(store.getCrewRank(GUILD_ID, FG_ROLE_ID, OTHER_ID), {
+    rank: 1,
+    of: 3,
+  });
+  assert.deepEqual(store.getCrewRank(GUILD_ID, FG_ROLE_ID, "555555555555555551"), {
+    rank: 3,
+    of: 3,
+  });
+  assert.equal(store.getCrewRank(GUILD_ID, FG_ROLE_ID, "555555555555555552"), null);
+});
+
+// ---------------------------------------------------------------------------
+// Store: persistence
+// ---------------------------------------------------------------------------
+
+test("activity survives a save/load round trip and the file is mode 0600", async () => {
+  const dir = await mkdtemp(joinPath(tmpdir(), "wild-activity-"));
+  const filePath = joinPath(dir, "fg-activity.json");
+  const store = new ActivityStore(filePath);
+  await store.load();
+  store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "persist-1");
+  store.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, T0 + 120_000);
+  await store.flush();
+  const mode = (await stat(filePath)).mode & 0o777;
+  assert.equal(mode, 0o600);
+
+  const reloaded = new ActivityStore(filePath);
+  await reloaded.load();
+  assert.deepEqual(reloaded.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID), {
+    messages: 1,
+    vcSeconds: 120,
+    points: 5,
+  });
+});
+
+test("a missing file starts empty and saves fine", async () => {
+  const dir = await mkdtemp(joinPath(tmpdir(), "wild-activity-"));
+  const filePath = joinPath(dir, "fg-activity.json");
+  const store = new ActivityStore(filePath);
+  await store.load();
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).points, 0);
+  store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "fresh-1");
+  await store.flush();
+  const parsed = JSON.parse(await readFile(filePath, "utf8"));
+  assert.equal(parsed.version, 1);
+  assert.equal(parsed.guilds[GUILD_ID].days[FG_ROLE_ID][MEMBER_ID][utcDateString(T0)].messages, 1);
+});
+
+test("a corrupt file starts empty and is never overwritten", async () => {
+  const dir = await mkdtemp(joinPath(tmpdir(), "wild-activity-"));
+  const filePath = joinPath(dir, "fg-activity.json");
+  await writeFile(filePath, "this is not json", "utf8");
+  const store = new ActivityStore(filePath);
+  await store.load();
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).points, 0);
+  store.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, T0, "corrupt-1");
+  await store.flush();
+  assert.equal(await readFile(filePath, "utf8"), "this is not json");
+});
+
+// ---------------------------------------------------------------------------
+// Tracker: message rules
+// ---------------------------------------------------------------------------
+
+test("tracker counts a valid message for the FG role the author holds", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  assert.equal(await tracker.handleMessage(makeMessage({}), fakeSettingsStore(settings)), true);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 1);
+});
+
+test("tracker enforces one counted message per user per 10 seconds", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "c1" }), settingsStore), true);
+  nowMs += 9_000;
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "c2" }), settingsStore), false);
+  nowMs += 1_000;
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "c3" }), settingsStore), true);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 2);
+});
+
+test("tracker ignores short messages, commands, bots, DMs, and non-text channels", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  // Too short (3 chars) and exactly 4 (counts).
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "s1", content: "hey" }), settingsStore), false);
+  nowMs += 11_000;
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "s2", content: "hey!" }), settingsStore), true);
+  nowMs += 11_000;
+  // Commands never count, even long ones.
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "s3", content: ",fg top" }), settingsStore), false);
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "s4", content: "/help fg" }), settingsStore), false);
+  // Bots never count.
+  assert.equal(
+    await tracker.handleMessage(
+      makeMessage({ id: "s5", bot: true, authorId: BOT_ID, member: makeMember(BOT_ID, [FG_ROLE_ID], true) }),
+      settingsStore,
+    ),
+    false,
+  );
+  // DMs (no guild) and non-text channels never count.
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "s6", guild: null }), settingsStore), false);
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "s7", textBased: false }), settingsStore), false);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 1);
+});
+
+test("tracker never counts a message delivered twice", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const message = makeMessage({ id: "dup-1" });
+  assert.equal(await tracker.handleMessage(message, settingsStore), true);
+  nowMs += 11_000;
+  assert.equal(await tracker.handleMessage(message, settingsStore), false);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 1);
+});
+
+test("tracker counts nothing for a member with no FG role, and points stay when the role is dropped", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const member = makeMember(MEMBER_ID, []);
+  assert.equal(await tracker.handleMessage(makeMessage({ member }), settingsStore), false);
+  // Earn points, then drop the role: the points stay, accrual stops.
+  const holder = makeMember(MEMBER_ID, [FG_ROLE_ID]);
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "d1", member: holder }), settingsStore), true);
+  holder.setRoles([]);
+  nowMs += 11_000;
+  assert.equal(await tracker.handleMessage(makeMessage({ id: "d2", member: holder }), settingsStore), false);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Tracker: voice rules
+// ---------------------------------------------------------------------------
+
+test("tracker opens a session on a qualifying join and credits it exactly on disconnect", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const setup = makeVoiceSetup();
+  // OTHER joins first so MEMBER is not alone.
+  const otherJoin = setup.join(OTHER_ID, setup.channel);
+  await tracker.handleVoiceState(otherJoin.oldState, otherJoin.newState, settingsStore);
+  const join = setup.join(MEMBER_ID, setup.channel);
+  await tracker.handleVoiceState(join.oldState, join.newState, settingsStore);
+  assert.ok(store.getSession(GUILD_ID, MEMBER_ID));
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 0);
+  nowMs += 150_000;
+  const leave = setup.leave(MEMBER_ID);
+  await tracker.handleVoiceState(leave.oldState, leave.newState, settingsStore);
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID), null);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 150);
+});
+
+test("tracker does not open a session for someone alone in VC", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const setup = makeVoiceSetup();
+  const join = setup.join(MEMBER_ID, setup.channel);
+  await tracker.handleVoiceState(join.oldState, join.newState, settingsStore);
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID), null);
+  // A second human joins: the first member gains a session too, even
+  // though their own voice state never fired.
+  const otherJoin = setup.join(OTHER_ID, setup.channel);
+  await tracker.handleVoiceState(otherJoin.oldState, otherJoin.newState, settingsStore);
+  assert.ok(store.getSession(GUILD_ID, MEMBER_ID));
+  assert.ok(store.getSession(GUILD_ID, OTHER_ID));
+});
+
+test("tracker closes the session when the last other human leaves", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const setup = makeVoiceSetup();
+  const joinOther = setup.join(OTHER_ID, setup.channel);
+  await tracker.handleVoiceState(joinOther.oldState, joinOther.newState, settingsStore);
+  const join = setup.join(MEMBER_ID, setup.channel);
+  await tracker.handleVoiceState(join.oldState, join.newState, settingsStore);
+  assert.ok(store.getSession(GUILD_ID, MEMBER_ID));
+  nowMs += 90_000;
+  const otherLeave = setup.leave(OTHER_ID);
+  await tracker.handleVoiceState(otherLeave.oldState, otherLeave.newState, settingsStore);
+  // MEMBER is now alone: their session closed at the leave, credited.
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID), null);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 90);
+});
+
+test("tracker ignores muted, deafened, AFK, role-less, and bot-only company", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const setup = makeVoiceSetup();
+  // OTHER is present, but MEMBER joins muted.
+  const otherJoin = setup.join(OTHER_ID, setup.channel);
+  await tracker.handleVoiceState(otherJoin.oldState, otherJoin.newState, settingsStore);
+  const mutedJoin = setup.join(MEMBER_ID, setup.channel, { mute: true });
+  await tracker.handleVoiceState(mutedJoin.oldState, mutedJoin.newState, settingsStore);
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID), null);
+  // Unmute: session opens now.
+  nowMs += 30_000;
+  const unmuted = setup.setMuted(MEMBER_ID, { mute: false });
+  await tracker.handleVoiceState(unmuted.oldState, unmuted.newState, settingsStore);
+  assert.ok(store.getSession(GUILD_ID, MEMBER_ID));
+  // Deafen mid-call: session closes at the deafen, credited.
+  nowMs += 60_000;
+  const deafened = setup.setMuted(MEMBER_ID, { deaf: true });
+  await tracker.handleVoiceState(deafened.oldState, deafened.newState, settingsStore);
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID), null);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 60);
+
+  // AFK channel never counts, even with company.
+  const setup2 = makeVoiceSetup();
+  const otherJoin2 = setup2.join(OTHER_ID, setup2.afk);
+  await tracker.handleVoiceState(otherJoin2.oldState, otherJoin2.newState, settingsStore);
+  const afkJoin = setup2.join(MEMBER_ID, setup2.afk);
+  await tracker.handleVoiceState(afkJoin.oldState, afkJoin.newState, settingsStore);
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID), null);
+
+  // A member with no FG role never accrues.
+  const setup3 = makeVoiceSetup();
+  const otherJoin3 = setup3.join(OTHER_ID, setup3.channel);
+  await tracker.handleVoiceState(otherJoin3.oldState, otherJoin3.newState, settingsStore);
+  setup3.memberFor(MEMBER_ID, []);
+  const noRole = setup3.join(MEMBER_ID, setup3.channel, { roleIds: [] });
+  await tracker.handleVoiceState(noRole.oldState, noRole.newState, settingsStore);
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID), null);
+
+  // A bot is not "another human".
+  const setup4 = makeVoiceSetup();
+  const botJoin = setup4.join(BOT_ID, setup4.channel, { bot: true, roleIds: [] });
+  await tracker.handleVoiceState(botJoin.oldState, botJoin.newState, settingsStore);
+  const aloneWithBot = setup4.join(MEMBER_ID, setup4.channel);
+  await tracker.handleVoiceState(aloneWithBot.oldState, aloneWithBot.newState, settingsStore);
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID), null);
+});
+
+test("tracker moves a session between channels without double-counting", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const setup = makeVoiceSetup();
+  const otherJoin = setup.join(OTHER_ID, setup.channel);
+  await tracker.handleVoiceState(otherJoin.oldState, otherJoin.newState, settingsStore);
+  const join = setup.join(MEMBER_ID, setup.channel);
+  await tracker.handleVoiceState(join.oldState, join.newState, settingsStore);
+  nowMs += 120_000;
+  // OTHER moves too, so MEMBER still has company in the new channel.
+  const otherMove = setup.join(OTHER_ID, setup.channel2);
+  await tracker.handleVoiceState(otherMove.oldState, otherMove.newState, settingsStore);
+  const move = setup.join(MEMBER_ID, setup.channel2);
+  await tracker.handleVoiceState(move.oldState, move.newState, settingsStore);
+  const session = store.getSession(GUILD_ID, MEMBER_ID);
+  assert.ok(session);
+  assert.equal(session.channelId, VC_CHANNEL_2_ID);
+  assert.equal(session.startedAt, nowMs);
+  nowMs += 60_000;
+  const leave = setup.leave(MEMBER_ID);
+  await tracker.handleVoiceState(leave.oldState, leave.newState, settingsStore);
+  // 120s in channel 1 + 60s in channel 2, each counted once.
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 180);
+});
+
+// ---------------------------------------------------------------------------
+// Tracker: heartbeat and restart recovery
+// ---------------------------------------------------------------------------
+
+test("heartbeat closes a session when the role is dropped, crediting only to the last heartbeat", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings();
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const setup = makeVoiceSetup();
+  const otherJoin = setup.join(OTHER_ID, setup.channel);
+  await tracker.handleVoiceState(otherJoin.oldState, otherJoin.newState, settingsStore);
+  const join = setup.join(MEMBER_ID, setup.channel);
+  await tracker.handleVoiceState(join.oldState, join.newState, settingsStore);
+  // 60s pass with the role still held: the heartbeat bumps the proof.
+  nowMs += 60_000;
+  await tracker.heartbeatTick(fakeClient([setup.guild as unknown as Record<string, unknown>]));
+  assert.ok(store.getSession(GUILD_ID, MEMBER_ID));
+  // The role is dropped (no voice event fires for that). 60s later
+  // the heartbeat notices: credit only to the last heartbeat (60s),
+  // never the unproven 60s after the drop.
+  setup.memberFor(MEMBER_ID).setRoles([]);
+  nowMs += 60_000;
+  await tracker.heartbeatTick(fakeClient([setup.guild as unknown as Record<string, unknown>]));
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID), null);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 60);
+});
+
+test("restart recovery credits an open session to its last heartbeat and reopens it when still in VC", async () => {
+  const dir = await mkdtemp(joinPath(tmpdir(), "wild-activity-"));
+  const filePath = joinPath(dir, "fg-activity.json");
+  const settings = makeSettings();
+  const settingsStore = fakeSettingsStore(settings);
+  let nowMs = T0;
+  // First lifetime: two members in VC, heartbeat proves 300s.
+  const store1 = new ActivityStore(filePath);
+  await store1.load();
+  const tracker1 = new ActivityTracker(store1, settingsStore, () => nowMs);
+  const setup = makeVoiceSetup();
+  const otherJoin = setup.join(OTHER_ID, setup.channel);
+  await tracker1.handleVoiceState(otherJoin.oldState, otherJoin.newState, settingsStore);
+  const join = setup.join(MEMBER_ID, setup.channel);
+  await tracker1.handleVoiceState(join.oldState, join.newState, settingsStore);
+  nowMs += 300_000;
+  await tracker1.heartbeatTick(fakeClient([setup.guild as unknown as Record<string, unknown>]));
+  await tracker1.flush();
+  assert.equal(store1.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 0);
+
+  // Restart: new store + tracker, same clock. Both are still in VC.
+  const store2 = new ActivityStore(filePath);
+  await store2.load();
+  const tracker2 = new ActivityTracker(store2, settingsStore, () => nowMs);
+  await tracker2.reconcile(fakeClient([setup.guild as unknown as Record<string, unknown>]));
+  // The pre-restart session is credited exactly to its heartbeat.
+  assert.equal(store2.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 300);
+  // And a fresh session is open from the reconcile moment.
+  const session = store2.getSession(GUILD_ID, MEMBER_ID);
+  assert.ok(session);
+  assert.equal(session.startedAt, nowMs);
+  // 60s more, then disconnect: only the fresh session's time is added.
+  nowMs += 60_000;
+  const leave = setup.leave(MEMBER_ID);
+  await tracker2.handleVoiceState(leave.oldState, leave.newState, settingsStore);
+  assert.equal(store2.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 360);
+});
+
+test("restart recovery drops a session when the member is no longer in VC", async () => {
+  const dir = await mkdtemp(joinPath(tmpdir(), "wild-activity-"));
+  const filePath = joinPath(dir, "fg-activity.json");
+  const settings = makeSettings();
+  const settingsStore = fakeSettingsStore(settings);
+  let nowMs = T0;
+  const store1 = new ActivityStore(filePath);
+  await store1.load();
+  const tracker1 = new ActivityTracker(store1, settingsStore, () => nowMs);
+  const setup = makeVoiceSetup();
+  const otherJoin = setup.join(OTHER_ID, setup.channel);
+  await tracker1.handleVoiceState(otherJoin.oldState, otherJoin.newState, settingsStore);
+  const join = setup.join(MEMBER_ID, setup.channel);
+  await tracker1.handleVoiceState(join.oldState, join.newState, settingsStore);
+  nowMs += 300_000;
+  await tracker1.heartbeatTick(fakeClient([setup.guild as unknown as Record<string, unknown>]));
+  await tracker1.flush();
+
+  // Restart: everyone left while the bot was down.
+  setup.leave(MEMBER_ID);
+  setup.leave(OTHER_ID);
+  const store2 = new ActivityStore(filePath);
+  await store2.load();
+  const tracker2 = new ActivityTracker(store2, settingsStore, () => nowMs);
+  await tracker2.reconcile(fakeClient([setup.guild as unknown as Record<string, unknown>]));
+  assert.equal(store2.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 300);
+  assert.equal(store2.getSession(GUILD_ID, MEMBER_ID), null);
+});
+
+// ---------------------------------------------------------------------------
+// Stats attribution: one member's activity credits exactly one crew
+// ---------------------------------------------------------------------------
+
+const FG_ACCESS = {
+  assignUserIds: [],
+  assignRoleIds: [],
+  shareUserIds: [],
+  shareRoleIds: [],
+};
+
+test("tracker credits a message to the owned FG role when the author holds two", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings({
+    fgRoles: { [FG_ROLE_ID]: FG_ACCESS, [FG_ROLE_2_ID]: FG_ACCESS },
+    fgRoleOwners: { [FG_ROLE_2_ID]: MEMBER_ID },
+  });
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const member = makeMember(MEMBER_ID, [FG_ROLE_ID, FG_ROLE_2_ID]);
+  assert.equal(await tracker.handleMessage(makeMessage({ member }), settingsStore), true);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID).messages, 1);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 0);
+});
+
+test("tracker credits a message to the main FG role, not the owned one, when they differ", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings({
+    fgRoles: { [FG_ROLE_ID]: FG_ACCESS, [FG_ROLE_2_ID]: FG_ACCESS },
+    fgRoleOwners: { [FG_ROLE_2_ID]: MEMBER_ID },
+    // Main is the shared role, not the owned one.
+    fgMains: { [MEMBER_ID]: FG_ROLE_ID },
+  });
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const member = makeMember(MEMBER_ID, [FG_ROLE_ID, FG_ROLE_2_ID]);
+  assert.equal(await tracker.handleMessage(makeMessage({ member }), settingsStore), true);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 1);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID).messages, 0);
+});
+
+test("points stay with the old crew after a main switch, and future activity credits the new main", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings({
+    fgRoles: { [FG_ROLE_ID]: FG_ACCESS, [FG_ROLE_2_ID]: FG_ACCESS },
+    fgRoleOwners: { [FG_ROLE_2_ID]: MEMBER_ID },
+    fgMains: { [MEMBER_ID]: FG_ROLE_ID },
+  });
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const member = makeMember(MEMBER_ID, [FG_ROLE_ID, FG_ROLE_2_ID]);
+  const send = async (id: string) => {
+    nowMs += 11_000; // past the 10s per-user message cooldown
+    assert.equal(await tracker.handleMessage(makeMessage({ id, member }), settingsStore), true);
+  };
+
+  // Two messages while the main is the shared role.
+  await send("switch-1");
+  await send("switch-2");
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 2);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID).messages, 0);
+
+  // Switch the main (as /fg main would): the old points stay put.
+  settings.fgMains[MEMBER_ID] = FG_ROLE_2_ID;
+  await send("switch-3");
+  await send("switch-4");
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 2);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID).messages, 2);
+});
+
+test("tracker credits a message to the lowest held FG role id when the author owns none", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings({
+    fgRoles: { [FG_ROLE_ID]: FG_ACCESS, [FG_ROLE_2_ID]: FG_ACCESS },
+    fgRoleOwners: {},
+  });
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  // Holds both, owns neither: FG_ROLE_ID ("555...") is lower than
+  // FG_ROLE_2_ID ("666..."), so it takes the credit.
+  const member = makeMember(MEMBER_ID, [FG_ROLE_2_ID, FG_ROLE_ID]);
+  assert.equal(await tracker.handleMessage(makeMessage({ member }), settingsStore), true);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 1);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID).messages, 0);
+});
+
+test("tracker credits nothing for a member authorised to share but holding no FG role", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings({
+    allowedUserIds: [MEMBER_ID],
+    fgRoleSharers: { [FG_ROLE_ID]: [MEMBER_ID] },
+  });
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const member = makeMember(MEMBER_ID, []);
+  assert.equal(await tracker.handleMessage(makeMessage({ member }), settingsStore), false);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).messages, 0);
+});
+
+test("tracker credits VC time to the owned FG role when the member holds two", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings({
+    fgRoles: { [FG_ROLE_ID]: FG_ACCESS, [FG_ROLE_2_ID]: FG_ACCESS },
+    fgRoleOwners: { [FG_ROLE_2_ID]: MEMBER_ID },
+  });
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const setup = makeVoiceSetup();
+  const otherJoin = setup.join(OTHER_ID, setup.channel);
+  await tracker.handleVoiceState(otherJoin.oldState, otherJoin.newState, settingsStore);
+  const join = setup.join(MEMBER_ID, setup.channel, {
+    roleIds: [FG_ROLE_ID, FG_ROLE_2_ID],
+  });
+  await tracker.handleVoiceState(join.oldState, join.newState, settingsStore);
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID)?.roleId, FG_ROLE_2_ID);
+  nowMs += 120_000;
+  const leave = setup.leave(MEMBER_ID);
+  await tracker.handleVoiceState(leave.oldState, leave.newState, settingsStore);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID).vcSeconds, 120);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 0);
+});
+
+test("tracker credits VC time to the lowest held FG role id when the member owns none", async () => {
+  const store = new ActivityStore(null);
+  const settings = makeSettings({
+    fgRoles: { [FG_ROLE_ID]: FG_ACCESS, [FG_ROLE_2_ID]: FG_ACCESS },
+    fgRoleOwners: {},
+  });
+  let nowMs = T0;
+  const tracker = new ActivityTracker(store, fakeSettingsStore(settings), () => nowMs);
+  const settingsStore = fakeSettingsStore(settings);
+  const setup = makeVoiceSetup();
+  const otherJoin = setup.join(OTHER_ID, setup.channel);
+  await tracker.handleVoiceState(otherJoin.oldState, otherJoin.newState, settingsStore);
+  const join = setup.join(MEMBER_ID, setup.channel, {
+    roleIds: [FG_ROLE_2_ID, FG_ROLE_ID],
+  });
+  await tracker.handleVoiceState(join.oldState, join.newState, settingsStore);
+  assert.equal(store.getSession(GUILD_ID, MEMBER_ID)?.roleId, FG_ROLE_ID);
+  nowMs += 60_000;
+  const leave = setup.leave(MEMBER_ID);
+  await tracker.handleVoiceState(leave.oldState, leave.newState, settingsStore);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_ID, MEMBER_ID).vcSeconds, 60);
+  assert.equal(store.getTotals(GUILD_ID, FG_ROLE_2_ID, MEMBER_ID).vcSeconds, 0);
+});

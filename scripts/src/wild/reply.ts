@@ -101,7 +101,7 @@ export function isRetryableDiscordError(error: unknown): boolean {
  * Only call this from an authorisation gate, before any other reply or
  * defer — never after a handler has already answered, and never for a
  * functional error (wrong usage, "you don't have an FG role", "that
- * role isn't an FG role", "that member already has an FG role", ...):
+ * role isn't an FG role", "that member already owns an FG role", ...):
  * those still reply as before. Ignoring is reply-only: the gate is
  * still enforced server-side and nothing happens. Best-effort: it
  * never throws.

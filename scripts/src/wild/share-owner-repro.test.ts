@@ -48,6 +48,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     blacklist: {},
     logChannelId: null,
     enforcementEnabled: true,
+    fgVcChannels: {},
+    fgVcCategoryId: null,
+    fgVcEnabled: false,
+    fgVcLastRotationMs: null,
+    fgMains: {},
     ...partial,
   };
 }
@@ -755,7 +760,9 @@ test("repro: owner with no FG role and zero FG roles gets the specific error, no
   }
 });
 
-test("repro: target already holds an FG role gets the specific error", async () => {
+test("repro: target already holds an FG role gets the offer (multi-hold)", async () => {
+  // Holding an FG role no longer blocks a share: the offer goes out,
+  // and the accept step offers a main chooser.
   const { store } = createStore(
     makeSettings({
       fgRoleOwners: { [FG_ROLE_ID]: OWNER_ID },
@@ -771,7 +778,13 @@ test("repro: target already holds an FG role gets the specific error", async () 
   try {
     assert.equal(await handlePrefixMessage(harness.message as never, store), true);
     assertNoGenericError(harness);
-    assert.match(sentText(harness.sent), /already have an FG role/i);
+    assert.equal(harness.sent.length, 1);
+    assert.equal(harness.sent[0].content, `<@${OTHER_ID}>`);
+    assert.equal(
+      offerEmbedDescription(harness.sent[0]),
+      `<@&${FG_ROLE_ID}>\nWould you like to accept Owner's FG role?`,
+    );
+    assert.equal(harness.collectors.length, 1);
   } finally {
     harness.restoreConsole();
   }

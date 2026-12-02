@@ -27,7 +27,8 @@ import { WILD_ERROR_REPLY, WILD_KEEP_REPLY } from "./reply.js";
  * owner. A normal member sees FG only; an FG owner also sees
  * rename/icon/remove/share/auth; whitelisted staff see Guard, Blacklist,
  * and more. A plain member with no FG role sees the FG category
- * with a short note and no commands they can't touch. Capability is
+ * with the activity commands (top, me) — the rest carry a short note
+ * and no commands they can't touch. Capability is
  * re-checked on every button press.
  *
  * Sleek layout: help shows only the syntax for the form it was invoked
@@ -41,8 +42,8 @@ import { WILD_ERROR_REPLY, WILD_KEEP_REPLY } from "./reply.js";
  *   "no FG role yet" note; Guard and Blacklist appear only when the
  *   user can use at least one of their commands), with buttons to jump
  *   to each one.
- * - Category: one field per visible command. FG has 15 subcommands for
- *   a fully privileged user, so it splits into 3 pages of 7, 7, and 1; for
+ * - Category: one field per visible command. FG has 17 subcommands for
+ *   a fully privileged user, so it splits into 3 pages of 7, 7, and 3; for
  *   other users the pages are re-computed after filtering. Guard and
  *   Blacklist fit on one page. Buttons: [Prev] [Next] where there is
  *   another page, plus [Back].
@@ -82,7 +83,7 @@ export type HelpMode = "slash" | "prefix";
 export interface HelpCapabilities {
   /** Server owner. */
   owner: boolean;
-  /** Server owner, or holding one of the six staff admin roles. */
+  /** Server owner, or holding the staff admin role. */
   admin: boolean;
   /** Whitelisted user, or holding a whitelisted role. */
   whitelisted: boolean;
@@ -195,8 +196,8 @@ export function computeHelpCapabilities(
       : null;
   if (!userId) return ALL_CAPS;
   const owner = Boolean(guildOwnerId) && userId === guildOwnerId;
-  // Admin is the server owner or a holder of one of the six staff
-  // admin roles — the Discord Administrator permission alone grants
+  // Admin is the server owner or a holder of the staff admin
+  // role — the Discord Administrator permission alone grants
   // nothing here.
   const admin =
     owner || ADMIN_ROLE_IDS.some((roleId) => memberHasRole(member, roleId));
@@ -264,13 +265,18 @@ export type HelpGate =
   | "fgOwnerOrPrivileged"
   | "holdsFgRole"
   | "canShare"
-  | "canAuth";
+  | "canAuth"
+  | "everyone";
 
 export function canSeeEntry(
   gate: HelpGate,
   caps: HelpCapabilities,
 ): boolean {
   switch (gate) {
+    case "everyone":
+      // Read-only boards anyone may use (top, me): no capability
+      // needed at all.
+      return true;
     case "privileged":
       return caps.privileged;
     case "manageServer":
@@ -494,6 +500,60 @@ const FG_ENTRIES: HelpEntry[] = [
     examplePrefix: ",fg auth list",
     gate: "canAuth",
   },
+  {
+    key: "fg top",
+    slash: "/fg top",
+    prefix: ",fg top",
+    purpose: "Top 10 FG roles by activity",
+    example: "/fg top",
+    examplePrefix: ",fg top",
+    gate: "everyone",
+  },
+  {
+    key: "fg me",
+    slash: "/fg me [@user]",
+    prefix: ",fg me [@user]",
+    purpose: "Your activity card, or someone else's",
+    example: "/fg me",
+    examplePrefix: ",fg me @Alex",
+    gate: "everyone",
+  },
+  {
+    key: "fg main",
+    slash: "/fg main <name>",
+    prefix: ",main <name>",
+    purpose: "Switch your main FG role (the crew your stats count toward)",
+    example: "/fg main My Role",
+    examplePrefix: ",main My Role",
+    gate: "holdsFgRole",
+  },
+  {
+    key: "fg vc setup",
+    slash: "/fg vc setup [#category]",
+    prefix: ",fg vc setup [#category]",
+    purpose: "Enable weekly FG voice channels",
+    example: "/fg vc setup",
+    examplePrefix: ",fg vc setup",
+    gate: "manageServer",
+  },
+  {
+    key: "fg vc rotate",
+    slash: "/fg vc rotate",
+    prefix: ",fg vc rotate",
+    purpose: "Run the FG voice channel rotation now",
+    example: "/fg vc rotate",
+    examplePrefix: ",fg vc rotate",
+    gate: "manageServer",
+  },
+  {
+    key: "fg vc off",
+    slash: "/fg vc off",
+    prefix: ",fg vc off",
+    purpose: "Stop the weekly FG voice channel rotation",
+    example: "/fg vc off",
+    examplePrefix: ",fg vc off",
+    gate: "manageServer",
+  },
 ];
 
 const BLACKLIST_ENTRIES: HelpEntry[] = [
@@ -565,6 +625,10 @@ const FG_SINGLE_WORDS: Record<string, string> = {
   list: "fg list",
   cleanup: "fg cleanup",
   share: "fg share",
+  top: "fg top",
+  me: "fg me",
+  main: "fg main",
+  vc: "fg vc setup",
 };
 
 export const helpCommand = new SlashCommandBuilder()

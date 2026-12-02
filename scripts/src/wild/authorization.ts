@@ -66,25 +66,20 @@ export function isFgStaff(member: GuildMember, settings: GuildSettings): boolean
 }
 
 /**
- * The six staff admin roles, by role ID. These are the user's staff
- * roles, baked into the bot: a member holding any one of them is a bot
- * admin in every server where the role exists. In a server without
- * these roles, only the server owner is a bot admin. The Discord
- * Administrator permission alone grants NOTHING — a member with
- * Administrator but no admin role (and not the owner) is an ordinary
- * member. There is no command to change this list (a future option).
+ * The staff admin role, by role ID. This is the user's staff role,
+ * baked into the bot: a member holding it is a bot admin in every
+ * server where the role exists. In a server without this role, only
+ * the server owner is a bot admin. The Discord Administrator
+ * permission alone grants NOTHING — a member with Administrator but
+ * no admin role (and not the owner) is an ordinary member. There is
+ * no command to change this list (a future option).
  */
 export const ADMIN_ROLE_IDS: readonly string[] = [
-  "1569765098883391510",
   "1572935769931255808",
-  "1528406720588546128",
-  "1528406720588546125",
-  "1528406720588546124",
-  "1572646478944407603",
 ];
 
 /**
- * Server owner OR a holder of one of the six staff admin roles.
+ * Server owner OR a holder of the staff admin role.
  * Admin-role holders can use the bot fully, exactly like the server
  * owner. Tolerant of partial/mock members: a member whose roles cannot
  * be read is not an admin unless their id is the owner's.
@@ -138,6 +133,12 @@ export function isWhitelisted(member: GuildMember, settings: GuildSettings): boo
  * to share only — an authed member need not hold the role at all.
  * The old /fg assign lists are still read here for backwards
  * compatibility: anyone listed there can share too.
+ *
+ * One rule overrides everything else: an FG owner can only ever
+ * share their OWN role. If they own a different FG role, they share
+ * nothing else — even when whitelisted or listed in this role's
+ * sharers. (A stale listing from before this rule still sits in the
+ * settings; it grants nothing here, and /fg cleanup prunes it.)
  */
 export function isFgSharer(
   member: GuildMember,
@@ -145,6 +146,9 @@ export function isFgSharer(
   settings: GuildSettings,
 ): boolean {
   if (settings.fgRoleOwners[roleId] === member.id) return true;
+  if (Object.values(settings.fgRoleOwners ?? {}).includes(member.id)) {
+    return false;
+  }
   if (isWhitelisted(member, settings)) return true;
   return (settings.fgRoleSharers[roleId] ?? []).includes(member.id);
 }

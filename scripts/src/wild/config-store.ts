@@ -10,8 +10,14 @@ export interface GuildSettings {
   fgRoles: Record<string, FgRoleAccess>;
   /** Role all FG roles sit under (Bleed-style base role). Null = not set. */
   fgBaseRoleId: string | null;
-  /** FG role id -> owner user id. One FG role per member (Wild rule). */
+  /** FG role id -> owner user id. One OWNED FG role per member (Wild rule); several may be held. */
   fgRoleOwners: Record<string, string>;
+  /**
+   * Main FG role: user id -> role id. One main per member — the crew
+   * their messages and VC time count toward. Set automatically to a
+   * member's first FG role; switchable with /fg main (or ,main).
+   */
+  fgMains: Record<string, string>;
   /**
    * FG role id -> user ids authorised to share that role. The FG role
    * owner, the server owner, and whitelisted staff are always authorised
@@ -29,6 +35,20 @@ export interface GuildSettings {
   blacklist: Record<string, string[]>;
   logChannelId: string | null;
   enforcementEnabled: boolean;
+  /**
+   * FG voice channels: FG role id -> voice channel id. Only ids in
+   * this map are ever deleted by the weekly rotation — the bot never
+   * deletes a channel it did not create for this feature (the one
+   * exception is /fg vc setup's cleanup, which deletes any voice
+   * channel named after an FG role, occupied or not).
+   */
+  fgVcChannels: Record<string, string>;
+  /** Category the FG voice channels live under. Null = not set up. */
+  fgVcCategoryId: string | null;
+  /** Weekly FG VC rotation on/off. */
+  fgVcEnabled: boolean;
+  /** When the FG VC rotation last ran (ms since epoch). Null = never. */
+  fgVcLastRotationMs: number | null;
 }
 
 export interface FgRoleAccess {
@@ -52,10 +72,15 @@ const emptySettings = (): GuildSettings => ({
   fgRoles: {},
   fgBaseRoleId: null,
   fgRoleOwners: {},
+  fgMains: {},
   fgRoleSharers: {},
   blacklist: {},
   logChannelId: null,
   enforcementEnabled: true,
+  fgVcChannels: {},
+  fgVcCategoryId: null,
+  fgVcEnabled: false,
+  fgVcLastRotationMs: null,
 });
 
 function parseOptionalSnowflake(
@@ -83,6 +108,68 @@ function parseFgRoleOwners(value: unknown, guildId: string): Record<string, stri
     owners[roleId] = userId;
   }
   return owners;
+}
+
+/** Main FG role: user id -> role id. Both sides must be snowflakes. */
+function parseFgMains(value: unknown, guildId: string): Record<string, string> {
+  if (value === undefined) return {};
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`FG main roles for server ${guildId} are invalid.`);
+  }
+  const mains: Record<string, string> = {};
+  for (const [userId, roleId] of Object.entries(value)) {
+    if (!isSnowflake(userId) || !isSnowflake(roleId)) {
+      throw new Error(`FG main roles for server ${guildId} are invalid.`);
+    }
+    mains[userId] = roleId;
+  }
+  return mains;
+}
+
+/** FG role id -> voice channel id. Both sides must be snowflakes. */
+function parseFgVcChannels(value: unknown, guildId: string): Record<string, string> {
+  if (value === undefined) return {};
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`FG voice channels for server ${guildId} are invalid.`);
+  }
+  const channels: Record<string, string> = {};
+  for (const [roleId, channelId] of Object.entries(value)) {
+    if (!isSnowflake(roleId) || !isSnowflake(channelId)) {
+      throw new Error(`FG voice channels for server ${guildId} are invalid.`);
+    }
+    channels[roleId] = channelId;
+  }
+  return channels;
+}
+
+/** Optional boolean flag. Undefined = false. */
+function parseOptionalBoolean(
+  value: unknown,
+  fieldName: string,
+  guildId: string,
+): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new Error(`Wild settings field ${fieldName} for server ${guildId} is invalid.`);
+  }
+  return value;
+}
+
+/** Optional ms-since-epoch timestamp. Undefined = never. */
+function parseOptionalTimestamp(
+  value: unknown,
+  fieldName: string,
+  guildId: string,
+): number | null {
+  if (value === undefined || value === null) return null;
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0
+  ) {
+    throw new Error(`Wild settings field ${fieldName} for server ${guildId} is invalid.`);
+  }
+  return value;
 }
 
 function isSnowflake(value: unknown): value is string {
@@ -236,6 +323,7 @@ function parseSettings(value: unknown, guildId: string): GuildSettings {
     // may still have it stored — it is ignored here, never read back,
     // and never written again, so those configs still load fine.
     fgRoleOwners: parseFgRoleOwners(candidate.fgRoleOwners, guildId),
+    fgMains: parseFgMains(candidate.fgMains, guildId),
     fgRoleSharers: parseFgRoleSharers(candidate.fgRoleSharers, guildId),
     blacklist: parseBlacklist(candidate.blacklist, guildId),
     logChannelId: parseOptionalSnowflake(
@@ -244,6 +332,22 @@ function parseSettings(value: unknown, guildId: string): GuildSettings {
       guildId,
     ),
     enforcementEnabled: candidate.enforcementEnabled ?? true,
+    fgVcChannels: parseFgVcChannels(candidate.fgVcChannels, guildId),
+    fgVcCategoryId: parseOptionalSnowflake(
+      candidate.fgVcCategoryId,
+      "fgVcCategoryId",
+      guildId,
+    ),
+    fgVcEnabled: parseOptionalBoolean(
+      candidate.fgVcEnabled,
+      "fgVcEnabled",
+      guildId,
+    ),
+    fgVcLastRotationMs: parseOptionalTimestamp(
+      candidate.fgVcLastRotationMs,
+      "fgVcLastRotationMs",
+      guildId,
+    ),
   };
 }
 
@@ -342,6 +446,7 @@ export class ConfigStore {
           ),
           fgBaseRoleId: current.fgBaseRoleId ?? null,
           fgRoleOwners: { ...current.fgRoleOwners },
+          fgMains: { ...(current.fgMains ?? {}) },
           fgRoleSharers: Object.fromEntries(
             Object.entries(current.fgRoleSharers ?? {}).map(([roleId, userIds]) => [
               roleId,
@@ -356,6 +461,10 @@ export class ConfigStore {
           ),
           logChannelId: current.logChannelId,
           enforcementEnabled: current.enforcementEnabled,
+          fgVcChannels: { ...(current.fgVcChannels ?? {}) },
+          fgVcCategoryId: current.fgVcCategoryId ?? null,
+          fgVcEnabled: current.fgVcEnabled ?? false,
+          fgVcLastRotationMs: current.fgVcLastRotationMs ?? null,
         }
       : emptySettings();
   }
@@ -381,6 +490,7 @@ export class ConfigStore {
       ),
       fgBaseRoleId: next.fgBaseRoleId ?? null,
       fgRoleOwners: { ...(next.fgRoleOwners ?? {}) },
+      fgMains: { ...(next.fgMains ?? {}) },
       fgRoleSharers: Object.fromEntries(
         Object.entries(next.fgRoleSharers ?? {}).map(([roleId, userIds]) => [
           roleId,
@@ -395,6 +505,10 @@ export class ConfigStore {
       ),
       logChannelId: next.logChannelId,
       enforcementEnabled: next.enforcementEnabled,
+      fgVcChannels: { ...(next.fgVcChannels ?? {}) },
+      fgVcCategoryId: next.fgVcCategoryId ?? null,
+      fgVcEnabled: next.fgVcEnabled ?? false,
+      fgVcLastRotationMs: next.fgVcLastRotationMs ?? null,
     });
 
     const snapshot: PersistedConfig = {

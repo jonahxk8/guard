@@ -4,6 +4,7 @@ import {
   ButtonBuilder,
   ButtonInteraction,
   ButtonStyle,
+  ChannelType,
   ChatInputCommandInteraction,
   ComponentType,
   Constants,
@@ -17,6 +18,13 @@ import {
   SlashCommandBuilder,
 } from "discord.js";
 import { ConfigStore, GuildSettings } from "./config-store.js";
+import {
+  ActivityStore,
+  creditedFgRoleId,
+  formatVcDuration,
+  rangeDates,
+  resolveMainFgRole,
+} from "./activity.js";
 import {
   DEFAULT_AVATAR_COLOR,
   getMemberAvatarDominantColor,
@@ -39,6 +47,13 @@ import {
   isUnknownMemberError,
 } from "./reply.js";
 import { isDangerousRole } from "./role-guard.js";
+import {
+  disableFgVcs,
+  rotateFgVcs,
+  setupFgVcs,
+  type FgVcRotationResult,
+  type FgVcSetupResult,
+} from "./fg-vc.js";
 
 /**
  * FG roles, Bleed booster-role style.
@@ -48,7 +63,7 @@ import { isDangerousRole } from "./role-guard.js";
  * role. Wild copies that model, with Wild adaptations (labelled as such
  * in the docs, NOT Bleed behaviour):
  *  - Eligibility is being whitelisted, not boosting the server.
- *  - One FG role per member (Wild rule).
+ *  - One OWNED FG role per member (Wild rule); several may be held.
  *  - /fg share is Wild-only. Bleed documents no share command.
  *
  * Sharing, Wild-only share + auth model (the award role system was
@@ -68,9 +83,13 @@ import { isDangerousRole } from "./role-guard.js";
  * the server owner, staff admins, whitelisted staff, the FG role
  * owner, and people authed for that role may share it.
  *
- * One FG role per member (Wild rule): a member may hold at most one FG
- * role in total, owned or shared. This is enforced going forward only —
- * members who already hold more than one keep them.
+ * One FG role per member is GONE (Wild rule, changed): a member may
+ * hold several FG roles at once — owned or shared. Ownership stays
+ * singular: one OWNED FG role per user. Each member has one main FG
+ * role, the crew their stats count toward: their first FG role
+ * becomes their main automatically, accepting a shared role offers
+ * a chooser when they already have a main, and they can switch it
+ * later with /fg main (or ,main).
  *
  * All slash replies are ephemeral embeds (short text in the description
  * of a colorless embed), except /fg list (colorless field embeds, no
@@ -82,6 +101,8 @@ import { isDangerousRole } from "./role-guard.js";
 
 const SHARE_TIMEOUT_MS = 5 * 60 * 1_000;
 const MAX_FG_NAME_LENGTH = 90;
+/** Most listed sharers one FG role may have (the owner never counts). */
+const MAX_AUTH_SHARERS = 5;
 
 /**
  * Parse a color: a hex code only — #rrggbb, rrggbb, #rgb, rgb, or
@@ -381,6 +402,56 @@ export const fgCommand = new SlashCommandBuilder()
             option.setName("role").setDescription("FG role (default: your FG role)"),
           ),
       ),
+  )
+  .addSubcommandGroup((group) =>
+    group
+      .setName("vc")
+      .setDescription("Voice channels for the most active FG roles")
+      .addSubcommand((command) =>
+        command
+          .setName("setup")
+          .setDescription("Enable weekly FG voice channels")
+          .addChannelOption((option) =>
+            option
+              .setName("category")
+              .setDescription("Category for the FG voice channels (default: create FG VCs)")
+              .addChannelTypes(ChannelType.GuildCategory),
+          ),
+      )
+      .addSubcommand((command) =>
+        command
+          .setName("rotate")
+          .setDescription("Run the FG voice channel rotation now"),
+      )
+      .addSubcommand((command) =>
+        command
+          .setName("off")
+          .setDescription("Stop the weekly FG voice channel rotation"),
+      ),
+  )
+  .addSubcommand((command) =>
+    command.setName("top").setDescription("Top 10 FG roles by activity"),
+  )
+  .addSubcommand((command) =>
+    command
+      .setName("me")
+      .setDescription("Your activity card, or another member's")
+      .addUserOption((option) =>
+        option.setName("member").setDescription("Member to show (default: you)"),
+      ),
+  )
+  .addSubcommand((command) =>
+    command
+      .setName("main")
+      .setDescription("Switch your main FG role (the crew your stats count toward)")
+      .addStringOption((option) =>
+        option
+          .setName("name")
+          .setDescription("Name of the FG role to main")
+          .setMinLength(1)
+          .setMaxLength(MAX_FG_NAME_LENGTH)
+          .setRequired(true),
+      ),
   );
 
 async function replyText(
@@ -429,8 +500,8 @@ function hasManageServer(interaction: ChatInputCommandInteraction): boolean {
 }
 
 /**
- * Gate for /fg base and /fg cleanup: the server owner, a holder of one
- * of the six staff admin roles, or a member with literal Manage Server.
+ * Gate for /fg base and /fg cleanup: the server owner, a holder of
+ * the staff admin role, or a member with literal Manage Server.
  * The Discord Administrator permission alone grants nothing (see
  * hasManageServer). Fetch the member fresh: a cached member could still
  * show a staff admin role that was already removed. (Whitelisted
@@ -487,10 +558,9 @@ function findOwnFgRole(
 }
 
 /**
- * Does this member hold ANY FG role (owned or shared)? One FG role per
- * member is the rule: a member who already holds one — their own or
- * one shared with them — cannot be given another. Only enforced going
- * forward; members who already hold more than one keep them.
+ * Does this member hold ANY FG role (owned or shared)? Holding
+ * several is allowed now — this only tells a first FG role from a
+ * later one (a first role auto-mains, a later one offers a chooser).
  */
 function memberHoldsAnyFgRole(
   member: { roles: { cache: { has: (roleId: string) => boolean } } },
@@ -499,6 +569,84 @@ function memberHoldsAnyFgRole(
   return Object.keys(settings.fgRoles).some((roleId) =>
     member.roles.cache.has(roleId),
   );
+}
+
+/** Roles (other than `exceptRoleId`) the user is listed to share. */
+function otherAuthRoles(
+  settings: GuildSettings,
+  userId: string,
+  exceptRoleId: string,
+): string[] {
+  const roles: string[] = [];
+  for (const [roleId, sharerIds] of Object.entries(settings.fgRoleSharers ?? {})) {
+    if (roleId === exceptRoleId) continue;
+    if (sharerIds.includes(userId)) roles.push(roleId);
+  }
+  return roles;
+}
+
+/** Truncate a button label to Discord's 80-character limit. */
+function truncateButtonLabel(label: string): string {
+  return label.length > 80 ? `${label.slice(0, 77)}...` : label;
+}
+
+/**
+ * Repair one member's stored main after a role loss: resolve the
+ * credited role from what they still hold (see resolveMainFgRole)
+ * and store it — or clear it when they hold nothing. Best-effort:
+ * a failed save is logged, and the live resolution heals itself at
+ * the next credit anyway.
+ */
+async function repairMemberMain(
+  store: ConfigStore,
+  guild: Guild,
+  userId: string,
+): Promise<void> {
+  const member = await guild.members.fetch(userId).catch(() => null);
+  if (!member) return;
+  const settings = store.get(guild.id);
+  const stored = settings.fgMains?.[userId] ?? null;
+  const resolved = resolveMainFgRole(member, settings);
+  if (resolved.main === stored) return;
+  const next = store.get(guild.id);
+  if (resolved.main === null) delete next.fgMains[userId];
+  else next.fgMains[userId] = resolved.main;
+  await store.set(guild.id, next).catch((error) => {
+    console.error("[wild] fg main repair failed:", describeDiscordError(error));
+  });
+}
+
+/**
+ * Repair the mains of every member whose stored main is one of the
+ * removed roles (their main role was deleted). Members are fetched
+ * once; only affected mains are rewritten, in a single save. A
+ * member who cannot be fetched keeps their stale main — the live
+ * resolution heals it at their next credit.
+ */
+async function repairMainsForRemovedRoles(
+  store: ConfigStore,
+  guild: Guild,
+  removedRoleIds: readonly string[],
+): Promise<void> {
+  if (removedRoleIds.length === 0) return;
+  const settings = store.get(guild.id);
+  const affected = Object.entries(settings.fgMains ?? {}).filter(([, roleId]) =>
+    removedRoleIds.includes(roleId),
+  );
+  if (affected.length === 0) return;
+  const members = await guild.members.fetch().catch(() => null);
+  if (!members) return;
+  const next = store.get(guild.id);
+  for (const [userId] of affected) {
+    const member = (members as Map<string, GuildMember>).get(userId);
+    if (!member) continue;
+    const resolved = resolveMainFgRole(member, next);
+    if (resolved.main === null) delete next.fgMains[userId];
+    else next.fgMains[userId] = resolved.main;
+  }
+  await store.set(guild.id, next).catch((error) => {
+    console.error("[wild] fg main repair failed:", describeDiscordError(error));
+  });
 }
 
 async function handleBaseCommand(
@@ -555,15 +703,25 @@ async function createFgRole(
     await replyText(interaction, "That person must be a member of this server first.");
     return;
   }
-  if (memberHoldsAnyFgRole(target, settings)) {
+  // Ownership stays singular: one OWNED FG role per user. Merely
+  // holding a shared role is fine — they may hold several.
+  const alreadyOwns = Object.values(settings.fgRoleOwners).some(
+    (ownerId) => ownerId === targetId,
+  );
+  if (alreadyOwns) {
     await replyText(
       interaction,
       forSelf
-        ? "You already have an FG role — use /fg rename or /fg remove first."
-        : "They already have an FG role — use /fg remove first.",
+        ? "You already own an FG role — use /fg rename or /fg remove first."
+        : "They already own an FG role — use /fg remove first.",
     );
     return;
   }
+  // A first FG role auto-mains: this role becomes their main when
+  // they held no FG role before. A member who already holds roles
+  // keeps their current main (the chooser on share accept, or /fg
+  // main, changes it).
+  const hadFgRoleBefore = memberHoldsAnyFgRole(target, settings);
 
   const name = nameInput.trim();
   if (!isValidFgName(name)) {
@@ -652,6 +810,7 @@ async function createFgRole(
     shareRoleIds: [],
   };
   nextSettings.fgRoleOwners[role.id] = targetId;
+  if (!hadFgRoleBefore) nextSettings.fgMains[targetId] = role.id;
   if (!nextSettings.protectedRoleIds.includes(role.id)) {
     nextSettings.protectedRoleIds.push(role.id);
   }
@@ -923,7 +1082,9 @@ async function handleAddCommand(
     return;
   }
   // The member is required: the role belongs to whoever is named,
-  // never to the caller by default.
+  // never to the caller by default. Holding other FG roles is fine
+  // now — a member may hold several; ownership stays singular, and
+  // the target's main is unchanged by an add (a first role auto-mains).
   const targetUser = interaction.options.getUser("member", true);
   const targetId = targetUser.id;
   const forSelf = targetId === interaction.user.id;
@@ -932,15 +1093,18 @@ async function handleAddCommand(
     await replyText(interaction, "That person must be a member of this server first.");
     return;
   }
-  if (memberHoldsAnyFgRole(target, settings)) {
+  // Ownership stays singular: one OWNED FG role per user. Merely
+  // holding a shared role is fine.
+  if (Object.values(settings.fgRoleOwners).some((ownerId) => ownerId === targetId)) {
     await replyText(
       interaction,
       forSelf
-        ? "You already have an FG role — use /fg rename or /fg remove first."
-        : "They already have an FG role — use /fg remove first.",
+        ? "You already own an FG role — use /fg rename or /fg remove first."
+        : "They already own an FG role — use /fg remove first.",
     );
     return;
   }
+  const hadFgRoleBefore = memberHoldsAnyFgRole(target, settings);
   const botMember =
     guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
   if (!botMember?.permissions.has(PermissionFlagsBits.ManageRoles)) {
@@ -979,6 +1143,7 @@ async function handleAddCommand(
     shareRoleIds: [],
   };
   nextSettings.fgRoleOwners[role.id] = targetId;
+  if (!hadFgRoleBefore) nextSettings.fgMains[targetId] = role.id;
   if (!nextSettings.protectedRoleIds.includes(role.id)) {
     nextSettings.protectedRoleIds.push(role.id);
   }
@@ -1191,6 +1356,11 @@ async function handleRemoveCommand(
             delete nextSettings.fgRoles[roleId];
             delete nextSettings.fgRoleOwners[roleId];
             delete nextSettings.fgRoleSharers[roleId];
+            // fgMains is keyed by user, not role: mains pointing at
+            // this role are repaired below, not deleted here.
+            const mainsToRepair = Object.entries(nextSettings.fgMains ?? {})
+              .filter(([, mainRoleId]) => mainRoleId === roleId)
+              .map(([userId]) => userId);
             nextSettings.protectedRoleIds = nextSettings.protectedRoleIds.filter(
               (id) => id !== roleId,
             );
@@ -1206,6 +1376,9 @@ async function handleRemoveCommand(
               });
               collector.stop("answered");
               return;
+            }
+            if (mainsToRepair.length > 0) {
+              await repairMainsForRemovedRoles(store, guild, [roleId]);
             }
             await button.update({
               embeds: [wildMessageEmbed("Your FG role is gone.")],
@@ -1313,6 +1486,7 @@ async function handleCleanupCommand(
   const nextSettings = store.get(guild.id);
   let removed = 0;
   let unregistered = 0;
+  const removedRoleIds: string[] = [];
   for (const [roleId, ownerId] of Object.entries(settings.fgRoleOwners)) {
     const role = guild.roles.cache.get(roleId);
     if (!role) {
@@ -1323,6 +1497,7 @@ async function handleCleanupCommand(
         (id) => id !== roleId,
       );
       unregistered += 1;
+      removedRoleIds.push(roleId);
       continue;
     }
     // Fetch forcefully (never the cache — see fetchMemberFresh). Only
@@ -1354,6 +1529,7 @@ async function handleCleanupCommand(
         (id) => id !== roleId,
       );
       removed += 1;
+      removedRoleIds.push(roleId);
     }
   }
   // FG roles with no owner record whose Discord role is gone.
@@ -1366,18 +1542,46 @@ async function handleCleanupCommand(
         (id) => id !== roleId,
       );
       unregistered += 1;
+      removedRoleIds.push(roleId);
     }
   }
-  if (removed === 0 && unregistered === 0) {
+  // Cross-role authorisations are invalid: an FG owner can only ever
+  // share their own role, so drop sharers who own a different FG
+  // role (stale listings from before that rule). Sharers who left
+  // the server are NOT pruned here — that is a separate approved
+  // item, and needs a member fetch per sharer.
+  let prunedSharers = 0;
+  const ownedRoleByUser = new Map<string, string>();
+  for (const [roleId, ownerId] of Object.entries(nextSettings.fgRoleOwners)) {
+    ownedRoleByUser.set(ownerId, roleId);
+  }
+  for (const [roleId, sharerIds] of Object.entries(nextSettings.fgRoleSharers)) {
+    const kept = sharerIds.filter((sharerId) => {
+      const ownedRoleId = ownedRoleByUser.get(sharerId);
+      return !ownedRoleId || ownedRoleId === roleId;
+    });
+    prunedSharers += sharerIds.length - kept.length;
+    if (kept.length === 0) delete nextSettings.fgRoleSharers[roleId];
+    else nextSettings.fgRoleSharers[roleId] = kept;
+  }
+  if (removed === 0 && unregistered === 0 && prunedSharers === 0) {
     await replyText(interaction, "Nothing to clean up — every FG role has an owner here.", false);
     return;
+  }
+  let cleanupMessage = `Cleaned up ${removed} FG role${removed === 1 ? "" : "s"} whose owner left, and removed ${unregistered} stale entr${unregistered === 1 ? "y" : "ies"}.`;
+  if (prunedSharers > 0) {
+    cleanupMessage += ` Also removed ${prunedSharers} authorisation${prunedSharers === 1 ? "" : "s"} for FG owners who were listed to share someone else's role.`;
   }
   await saveSettings(
     interaction,
     store,
     nextSettings,
-    `Cleaned up ${removed} FG role${removed === 1 ? "" : "s"} whose owner left, and removed ${unregistered} stale entr${unregistered === 1 ? "y" : "ies"}.`,
+    cleanupMessage,
   );
+  // Mains pointing at a removed role repair to the next credited
+  // role (or clear). Runs after the cleanup save, against the live
+  // settings; if the save above failed it is a no-op.
+  await repairMainsForRemovedRoles(store, guild, removedRoleIds);
 }
 
 /**
@@ -1385,9 +1589,10 @@ async function handleCleanupCommand(
  * arguments: the bot drops the FG role the caller currently holds.
  * Owners cannot drop their own role — /fg remove is the owner path.
  * No config change: the role still exists, owned by someone else;
- * the caller simply no longer holds it, which frees their one-FG-role
- * slot. The guard cannot interfere: it only watches role GRANTS
- * (audit entries with "$add" changes), never removals.
+ * the caller simply no longer holds it. Dropping their main repairs
+ * it to the next credited role (see resolveMainFgRole). The guard
+ * cannot interfere: it only watches role GRANTS (audit entries with
+ * "$add" changes), never removals.
  */
 async function handleDropCommand(
   interaction: ChatInputCommandInteraction,
@@ -1429,6 +1634,10 @@ async function handleDropCommand(
     );
     return;
   }
+  // Dropping their main repairs it to the next credited role.
+  if (settings.fgMains?.[interaction.user.id] === heldRoleId) {
+    await repairMemberMain(store, guild, interaction.user.id);
+  }
   await replyText(
     interaction,
     `Dropped ${role ? roleMention(role) : "your FG role"}.`,
@@ -1451,14 +1660,40 @@ async function handleMembersCommand(
 ): Promise<void> {
   const guild = interaction.guild!;
   const settings = store.get(guild.id);
+  // Defer FIRST: listing holders needs a full-server member fetch
+  // (guild.members.fetch() with no arguments), which takes longer
+  // than Discord's 3-second slash window on any real server — the
+  // interaction expired before the list was ready, so the bot showed
+  // nothing at all. The defer is ephemeral, like the reply, and the
+  // list is sent by editing it. The prefix fake has no deferReply,
+  // so this is a no-op there — the prefix path replies as before.
+  let deferred = false;
+  if (typeof interaction.deferReply === "function") {
+    await interaction.deferReply({ ephemeral: true });
+    deferred = true;
+  }
+  // Errors after the defer (slash) must be follow-ups: replying again
+  // would throw "already acknowledged". Before the defer, or on prefix,
+  // replyText works as before.
+  const membersError = async (content: string): Promise<void> => {
+    if (deferred) {
+      await interaction.followUp({
+        embeds: [wildMessageEmbed(content)],
+        ephemeral: true,
+        [WILD_ERROR_REPLY]: true,
+      } as Parameters<ChatInputCommandInteraction["followUp"]>[0]);
+    } else {
+      await replyText(interaction, content);
+    }
+  };
   const member = await fetchMemberFresh(guild, interaction.user.id);
   if (!member) {
-    await replyText(interaction, "You need to be a member of this server first.");
+    await membersError("You need to be a member of this server first.");
     return;
   }
   const resolved = resolveShareRole(guild, member, settings);
   if ("error" in resolved) {
-    await replyText(interaction, resolved.error);
+    await membersError(resolved.error);
     return;
   }
   const role = resolved.role;
@@ -1490,11 +1725,16 @@ async function handleMembersCommand(
   } else {
     description = lines.join("\n") + (extra > 0 ? `\n+${extra} more` : "");
   }
-  await interaction.reply({
-    embeds: [wildEmbed(`Members of ${roleDisplayName(role)}`, description)],
-    ephemeral: true,
-    allowedMentions: { parse: [] },
-  });
+  const embed = wildEmbed(`Members of ${roleDisplayName(role)}`, description);
+  if (deferred) {
+    await interaction.editReply({ embeds: [embed] });
+  } else {
+    await interaction.reply({
+      embeds: [embed],
+      ephemeral: true,
+      allowedMentions: { parse: [] },
+    });
+  }
 }
 
 /**
@@ -1598,7 +1838,16 @@ async function handleAuthCommand(
     }
     for (const userId of sharerIds.slice(0, 24)) {
       const sharer = await guild.members.fetch(userId).catch(() => null);
-      lines.push(sharer ? memberDisplayName(sharer) : userId);
+      if (!sharer) {
+        lines.push(userId);
+        continue;
+      }
+      // Stale authorisations are hidden, not deleted here: an FG
+      // owner can only share their own role, so a sharer who now
+      // owns a different FG role no longer counts (isFgSharer
+      // returns false for them). /fg cleanup prunes the listing.
+      if (!isFgSharer(sharer, role.id, settings)) continue;
+      lines.push(memberDisplayName(sharer));
     }
     await interaction.reply({
       embeds: [
@@ -1630,11 +1879,42 @@ async function handleAuthCommand(
       );
       return;
     }
+    // An FG owner can only ever share their own role: if the target
+    // owns any FG role (a different one — the same-role case is
+    // handled above), they cannot be authorised for someone else's.
+    if (Object.values(settings.fgRoleOwners ?? {}).includes(target.id)) {
+      await replyText(
+        interaction,
+        `${memberDisplayName(target)} already owns their own FG role, so they can't be authorised to share someone else's.`,
+      );
+      return;
+    }
     if (sharers.includes(target.id)) {
       await replyText(
         interaction,
         `${memberDisplayName(target)} is already authorised to share ${roleDisplayName(role)}.`,
       );
+      return;
+    }
+    // At most 5 listed sharers per role (the owner never counts —
+    // they are always authorised and never listed). Lists over 5 from
+    // before this cap are grandfathered: they stay, but no new adds
+    // until the role is back under 5. Checked before the move
+    // confirm below — no point offering a move into a full role.
+    if (sharers.length >= MAX_AUTH_SHARERS) {
+      await replyText(
+        interaction,
+        `${roleDisplayName(role)} already has 5 authorised sharers. Remove one first.`,
+      );
+      return;
+    }
+    // A non-owner may be authorised for only ONE role at a time. When
+    // the target is already authorised elsewhere, ask first: Yes
+    // moves them (old listing removed, new one added), No leaves
+    // everything as it is.
+    const otherRoles = otherAuthRoles(nextSettings, target.id, role.id);
+    if (otherRoles.length > 0) {
+      await askAuthMove(interaction, store, role, target, otherRoles);
       return;
     }
     nextSettings.fgRoleSharers[role.id] = [...sharers, target.id];
@@ -1669,6 +1949,160 @@ async function handleAuthCommand(
     nextSettings,
     `${memberDisplayName(target)} can no longer share ${roleDisplayName(role)}. They keep the role itself if they have it.`,
   );
+}
+
+/**
+ * Ask before moving a member's authorisation: they are already
+ * authorised to share other FG role(s), and a non-owner may be
+ * authorised for only one role at a time. Yes removes the old
+ * listing(s) and authorises them for the new role; No (or timeout)
+ * changes nothing. Only the caller may click. Same Yes/No pattern
+ * as the /fg remove confirmation.
+ */
+async function askAuthMove(
+  interaction: ChatInputCommandInteraction,
+  store: ConfigStore,
+  role: Role,
+  target: GuildMember,
+  otherRoleIds: string[],
+): Promise<void> {
+  const guild = interaction.guild!;
+  const otherNames = otherRoleIds
+    .map((id) => {
+      const other = guild.roles.cache.get(id);
+      return other ? roleDisplayName(other) : `Deleted role \`${id}\``;
+    })
+    .join(", ");
+  await interaction.reply({
+    embeds: [
+      wildEmbed(
+        "Move authorisation?",
+        `${memberDisplayName(target)} is already authorised to share ${otherNames}. Tap Yes to remove them from ${otherNames} and authorise them for ${roleDisplayName(role)} instead.`,
+      ),
+    ],
+    components: [buildDecisionButtons("fg-auth-move")],
+    ephemeral: true,
+    allowedMentions: { parse: [] },
+    // Confirmation with a live collector: never auto-delete.
+    [WILD_KEEP_REPLY]: true,
+  } as Parameters<ChatInputCommandInteraction["reply"]>[0]);
+  const confirm = await interaction.fetchReply();
+  const collector = confirm.createMessageComponentCollector({
+    componentType: ComponentType.Button,
+    time: SHARE_TIMEOUT_MS,
+  });
+
+  let finishing = false;
+  collector.on("collect", async (button) => {
+    if (button.customId !== "fg-auth-move:yes" && button.customId !== "fg-auth-move:no") {
+      await button.deferUpdate().catch(() => undefined);
+      return;
+    }
+    if (button.user.id !== interaction.user.id) {
+      await button
+        .reply({
+          embeds: [wildMessageEmbed("This confirmation isn't for you.")],
+          ephemeral: true,
+        })
+        .catch(() => undefined);
+      return;
+    }
+    if (finishing) {
+      await button.deferUpdate().catch(() => undefined);
+      return;
+    }
+    finishing = true;
+    try {
+      if (button.customId === "fg-auth-move:no") {
+        await button.update({
+          embeds: [
+            wildMessageEmbed(
+              `${memberDisplayName(target)} is still authorised to share ${otherNames}.`,
+            ),
+          ],
+          components: [],
+          allowedMentions: { parse: [] },
+        });
+      } else {
+        // Re-check at click time: the listings (and the cap) may
+        // have changed since the confirm went out.
+        const fresh = store.get(guild.id);
+        const currentSharers = fresh.fgRoleSharers[role.id] ?? [];
+        if (currentSharers.includes(target.id)) {
+          await button.update({
+            embeds: [
+              wildMessageEmbed(
+                `${memberDisplayName(target)} is already authorised to share ${roleDisplayName(role)}.`,
+              ),
+            ],
+            components: [],
+            allowedMentions: { parse: [] },
+          });
+        } else if (currentSharers.length >= MAX_AUTH_SHARERS) {
+          await button.update({
+            embeds: [
+              wildMessageEmbed(
+                `${roleDisplayName(role)} already has 5 authorised sharers. Remove one first.`,
+              ),
+            ],
+            components: [],
+            allowedMentions: { parse: [] },
+          });
+        } else {
+          const next = store.get(guild.id);
+          for (const id of otherRoleIds) {
+            const list = (next.fgRoleSharers[id] ?? []).filter(
+              (userId) => userId !== target.id,
+            );
+            if (list.length === 0) delete next.fgRoleSharers[id];
+            else next.fgRoleSharers[id] = list;
+          }
+          next.fgRoleSharers[role.id] = [...currentSharers, target.id];
+          try {
+            await store.set(guild.id, next);
+            await button.update({
+              embeds: [
+                wildMessageEmbed(
+                  `${memberDisplayName(target)} can now share ${roleDisplayName(role)}. They are no longer authorised to share ${otherNames}.`,
+                ),
+              ],
+              components: [],
+              allowedMentions: { parse: [] },
+            });
+          } catch {
+            await button.update({
+              embeds: [
+                wildMessageEmbed("The bot couldn't save that change. Try again."),
+              ],
+              components: [],
+              allowedMentions: { parse: [] },
+            });
+          }
+        }
+      }
+    } catch {
+      if (!button.replied && !button.deferred) {
+        await button
+          .reply({
+            embeds: [wildMessageEmbed("The bot couldn't finish that.")],
+            ephemeral: true,
+          })
+          .catch(() => undefined);
+      }
+    }
+    collector.stop("answered");
+  });
+
+  collector.on("end", async (_collected, reason) => {
+    if (reason !== "time") return;
+    await confirm
+      .edit({
+        embeds: [wildMessageEmbed("Authorisation move expired — nothing changed.")],
+        components: [buildDecisionButtons("fg-auth-move", true)],
+        allowedMentions: { parse: [] },
+      })
+      .catch(() => undefined);
+  });
 }
 
 /**
@@ -1815,14 +2249,12 @@ async function finishShareOffer(
     return true;
   }
 
-  // One FG role per member, re-checked at accept time: the target
-  // may have gained an FG role since the offer was sent.
-  if (memberHoldsAnyFgRole(target, store.get(guild.id))) {
-    await endOffer(`<@${targetId}> already has an FG role.`);
-    return true;
-  }
-
+  // Holding FG roles is fine now — a member may hold several, and
+  // the accept step offers a main chooser when they already have one.
   try {
+    // The target's main BEFORE the role lands: a first FG role
+    // auto-mains below; an existing main fires the chooser instead.
+    const mainBefore = resolveMainFgRole(target, store.get(guild.id));
     await target.roles.add(role, `FG role accepted by ${targetId}`);
     // The FG role's owner hears about it when someone ELSE shares
     // their role and the target accepts — one line, no log entry.
@@ -1845,12 +2277,182 @@ async function finishShareOffer(
       }
     }
     await endOffer(`<@${targetId}> accepted <@&${roleId}>.`);
+    // Main role: a first FG role auto-mains, silently — this was
+    // their first FG role, so it becomes their main. When they
+    // already had a main, they choose: main the new role, or keep
+    // maining the current one. The chooser is a private follow-up
+    // to the acceptor only — it never pings anyone.
+    if (!mainBefore.roleId) {
+      const postSettings = store.get(guild.id);
+      if (!postSettings.fgMains?.[targetId]) {
+        postSettings.fgMains[targetId] = roleId;
+        await store.set(guild.id, postSettings).catch((error) => {
+          console.error(
+            "[wild] fg main auto-assign failed:",
+            describeDiscordError(error),
+          );
+        });
+      }
+    } else if (mainBefore.roleId !== roleId) {
+      await sendMainChooser(
+        button,
+        guild,
+        store,
+        targetId,
+        roleId,
+        mainBefore.roleId,
+      );
+    }
   } catch {
     await endOffer(
       "The bot couldn't give them this role. Ask server staff to check its permissions.",
     );
   }
   return true;
+}
+
+/** The main chooser's two buttons: main the new role, or keep the current main. */
+function buildMainChooserButtons(
+  newLabel: string,
+  keepLabel: string,
+  disabled = false,
+): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId("fg-main-choose:new")
+      .setLabel(truncateButtonLabel(newLabel))
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(disabled),
+    new ButtonBuilder()
+      .setCustomId("fg-main-choose:keep")
+      .setLabel(truncateButtonLabel(keepLabel))
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(disabled),
+  );
+}
+
+/**
+ * After a share accept by someone who already had a main: a private
+ * follow-up asking which FG role their stats should count toward —
+ * the new role, or the main they already had. Only the acceptor may
+ * click. On timeout the buttons disable and the main stays as-is.
+ * Points never move: only future activity credits the new main.
+ */
+async function sendMainChooser(
+  button: ButtonInteraction,
+  guild: Guild,
+  store: ConfigStore,
+  targetId: string,
+  newRoleId: string,
+  currentMainRoleId: string,
+): Promise<void> {
+  const newRole = guild.roles.cache.get(newRoleId);
+  const currentRole = guild.roles.cache.get(currentMainRoleId);
+  const newName = newRole ? roleDisplayName(newRole) : `Deleted role \`${newRoleId}\``;
+  const currentName = currentRole
+    ? roleDisplayName(currentRole)
+    : `Deleted role \`${currentMainRoleId}\``;
+  const newLabel = `Main ${newRole?.name ?? "new role"}`;
+  const keepLabel = `Keep ${currentRole?.name ?? "current"}`;
+  const chooser = await button
+    .followUp({
+      embeds: [
+        wildEmbed(
+          "Choose your main FG role",
+          `You accepted ${newName}. You already main ${currentName}. Which one should your stats count toward?`,
+        ),
+      ],
+      components: [buildMainChooserButtons(newLabel, keepLabel)],
+      ephemeral: true,
+      allowedMentions: { parse: [] },
+    })
+    .catch(() => null);
+  if (!chooser) return;
+  const collector = chooser.createMessageComponentCollector({
+    componentType: ComponentType.Button,
+    time: SHARE_TIMEOUT_MS,
+  });
+
+  let finishing = false;
+  collector.on("collect", async (choice) => {
+    if (
+      choice.customId !== "fg-main-choose:new" &&
+      choice.customId !== "fg-main-choose:keep"
+    ) {
+      await choice.deferUpdate().catch(() => undefined);
+      return;
+    }
+    if (choice.user.id !== targetId) {
+      await choice
+        .reply({
+          embeds: [wildMessageEmbed("This choice isn't for you.")],
+          ephemeral: true,
+        })
+        .catch(() => undefined);
+      return;
+    }
+    if (finishing) {
+      await choice.deferUpdate().catch(() => undefined);
+      return;
+    }
+    finishing = true;
+    try {
+      const pickedNew = choice.customId === "fg-main-choose:new";
+      const chosenRoleId = pickedNew ? newRoleId : currentMainRoleId;
+      const chosenName = pickedNew ? newName : currentName;
+      const next = store.get(guild.id);
+      next.fgMains[targetId] = chosenRoleId;
+      try {
+        await store.set(guild.id, next);
+      } catch {
+        await choice.update({
+          embeds: [
+            wildMessageEmbed("The bot couldn't save that change. Try again."),
+          ],
+          components: [],
+          allowedMentions: { parse: [] },
+        });
+        collector.stop("answered");
+        return;
+      }
+      await choice.update({
+        embeds: [
+          wildMessageEmbed(
+            pickedNew
+              ? `Your main FG role is now ${chosenName}. Your stats count toward ${chosenName}.`
+              : `Your main FG role stays ${chosenName}. Your stats count toward ${chosenName}.`,
+          ),
+        ],
+        components: [],
+        allowedMentions: { parse: [] },
+      });
+    } catch {
+      if (!choice.replied && !choice.deferred) {
+        await choice
+          .reply({
+            embeds: [wildMessageEmbed("The bot couldn't finish that.")],
+            ephemeral: true,
+          })
+          .catch(() => undefined);
+      }
+    }
+    collector.stop("answered");
+  });
+
+  collector.on("end", async (_collected, reason) => {
+    if (reason !== "time") return;
+    await chooser
+      .edit({
+        embeds: [
+          wildMessageEmbed(
+            `Main choice expired — your main FG role is still ${currentName}.`,
+          ),
+        ],
+        components: [buildMainChooserButtons(newLabel, keepLabel, true)],
+        allowedMentions: { parse: [] },
+      })
+      .catch(() => undefined);
+  });
 }
 
 /** Delay before the one retry of a failed offer send. */
@@ -1959,12 +2561,8 @@ async function handleShareCommand(
     return;
   }
   const role = resolved.role;
-  // One FG role per member: the target may not already hold any FG
-  // role, owned or shared.
-  if (memberHoldsAnyFgRole(target, settings)) {
-    await shareError("They already have an FG role.");
-    return;
-  }
+  // Holding FG roles is fine now — a member may hold several, and
+  // the accept step offers a main chooser when they already have one.
 
   const botMember =
     guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
@@ -2136,9 +2734,440 @@ async function handleShareCommand(
   });
 }
 
+/**
+ * /fg top — all FG roles ranked by all-time activity (Statbot's `s?t`
+ * parallel, one list, no drill-downs). Each crew shows its total
+ * score plus messages and voice separately, so a crew's shape is
+ * visible at a glance. Plain role names, never mentions — the board
+ * never pings anyone. Open to everyone: it is a read-only board.
+ */
+async function handleTopCommand(
+  interaction: ChatInputCommandInteraction,
+  store: ConfigStore,
+  activity: ActivityStore,
+): Promise<void> {
+  const guild = interaction.guild!;
+  const settings = store.get(guild.id);
+  const top = activity.getTopCrews(
+    guild.id,
+    Object.keys(settings.fgRoles),
+    10,
+  );
+  if (top.length === 0) {
+    await replyText(
+      interaction,
+      "No FG activity yet — chat or join VC with an FG role to get on the board.",
+      false,
+    );
+    return;
+  }
+  const lines = top.map((entry, index) => {
+    const role = guild.roles.cache.get(entry.roleId);
+    const name = role
+      ? roleDisplayName(role)
+      : `Deleted role \`${entry.roleId}\``;
+    return `${index + 1}. ${name} — ${entry.points} pts (${entry.messages} messages, ${formatVcDuration(entry.vcSeconds)} in VC)`;
+  });
+  await interaction.reply({
+    embeds: [wildEmbed("Top FG roles", lines.join("\n"))],
+    ephemeral: true,
+    allowedMentions: { parse: [] },
+  });
+}
+
+/**
+ * /fg me [@user] — the individual activity card (Statbot's `s?me` /
+ * `s?u` parallel). No argument = your own card; with @user = that
+ * person's card. Shows their FG role, their rank inside their crew
+ * by all-time total score, and messages + VC time for today, the
+ * last 7 days, and the last 30 days (UTC days). Plain names, no
+ * pings. Open to everyone; a person with no FG role gets the plain
+ * error — there is nothing to track for them.
+ */
+async function handleMeCommand(
+  interaction: ChatInputCommandInteraction,
+  store: ConfigStore,
+  activity: ActivityStore,
+): Promise<void> {
+  const guild = interaction.guild!;
+  const settings = store.get(guild.id);
+  const targetUser = interaction.options.getUser("member", false);
+  const targetId = targetUser?.id ?? interaction.user.id;
+  const isSelf = targetId === interaction.user.id;
+  const target = await fetchMemberFresh(guild, targetId);
+  if (!target) {
+    await replyText(
+      interaction,
+      isSelf
+        ? "You need to be a member of this server first."
+        : "That person must be a member of this server first.",
+    );
+    return;
+  }
+  // The card shows the role the member's activity credits: their
+  // main FG role (see resolveMainFgRole) — the same rule the tracker
+  // uses, so the card and the stats never disagree.
+  const roleId = creditedFgRoleId(target, settings);
+  if (!roleId) {
+    await replyText(
+      interaction,
+      isSelf
+        ? "You don't have an FG role yet — ask an admin or whitelisted member to create one for you."
+        : "They don't have an FG role to track.",
+    );
+    return;
+  }
+  const role = guild.roles.cache.get(roleId);
+  const roleName = role
+    ? roleDisplayName(role)
+    : `Deleted role \`${roleId}\``;
+  const now = Date.now();
+  const total = activity.getTotals(guild.id, roleId, targetId);
+  const rank = activity.getCrewRank(guild.id, roleId, targetId);
+  const today = activity.getUserRangeStats(
+    guild.id,
+    roleId,
+    targetId,
+    rangeDates(now, 1),
+  );
+  const week = activity.getUserRangeStats(
+    guild.id,
+    roleId,
+    targetId,
+    rangeDates(now, 7),
+  );
+  const month = activity.getUserRangeStats(
+    guild.id,
+    roleId,
+    targetId,
+    rangeDates(now, 30),
+  );
+  const rangeLine = (stats: { messages: number; vcSeconds: number }): string =>
+    `${stats.messages} messages, ${formatVcDuration(stats.vcSeconds)} in VC`;
+  await interaction.reply({
+    embeds: [
+      wildFieldEmbed(`Stats for ${memberDisplayName(target)}`, [
+        { name: "FG role", value: roleName },
+        {
+          name: "Total",
+          value: `${total.points} pts (${rangeLine(total)})`,
+        },
+        {
+          name: "Rank in crew",
+          value: rank ? `#${rank.rank} of ${rank.of}` : "Not ranked yet",
+        },
+        { name: "Today", value: rangeLine(today) },
+        { name: "Last 7 days", value: rangeLine(week) },
+        { name: "Last 30 days", value: rangeLine(month) },
+      ]),
+    ],
+    ephemeral: true,
+    allowedMentions: { parse: [] },
+  });
+}
+
+/**
+ * /fg main <name> — switch your main FG role, the crew your stats
+ * count toward. The name must match an FG role exactly (case
+ * insensitive). The caller must hold the role. A Yes/No confirmation
+ * explains that future messages and VC time count toward the new
+ * role, and the old role's points stay with the old role — points
+ * never move. Only the caller may click. Same Yes/No pattern as the
+ * /fg remove confirmation.
+ */
+async function handleMainCommand(
+  interaction: ChatInputCommandInteraction,
+  store: ConfigStore,
+): Promise<void> {
+  const guild = interaction.guild!;
+  const settings = store.get(guild.id);
+  const input = (interaction.options.getString("name", true) ?? "").trim();
+  if (!input) {
+    await replyText(interaction, "Say which FG role to main: /fg main <name>.");
+    return;
+  }
+  const matches = Object.keys(settings.fgRoles)
+    .map((roleId) => guild.roles.cache.get(roleId))
+    .filter((role): role is Role => Boolean(role))
+    .filter((role) => role.name.toLowerCase() === input.toLowerCase());
+  if (matches.length === 0) {
+    await replyText(
+      interaction,
+      `No FG role called "${input}" — check the name and try again.`,
+    );
+    return;
+  }
+  if (matches.length > 1) {
+    await replyText(
+      interaction,
+      `More than one FG role is called "${input}": ${matches.map((role) => roleDisplayName(role)).join(", ")}. Give a clearer name.`,
+    );
+    return;
+  }
+  const role = matches[0];
+  const member = await fetchMemberFresh(guild, interaction.user.id);
+  if (!member) {
+    await replyText(interaction, "You need to be a member of this server first.");
+    return;
+  }
+  if (!member.roles.cache.has(role.id)) {
+    await replyText(
+      interaction,
+      `You don't hold ${roleDisplayName(role)} — you can only main an FG role you have.`,
+    );
+    return;
+  }
+  const resolved = resolveMainFgRole(member, settings);
+  const currentRoleId = resolved.roleId;
+  if (currentRoleId === role.id) {
+    // Already their main in effect — repair the stored main if it
+    // was stale, silently.
+    if ((settings.fgMains?.[interaction.user.id] ?? null) !== role.id) {
+      const next = store.get(guild.id);
+      next.fgMains[interaction.user.id] = role.id;
+      await store.set(guild.id, next).catch(() => undefined);
+    }
+    await replyText(
+      interaction,
+      `${roleDisplayName(role)} is already your main FG role.`,
+      false,
+    );
+    return;
+  }
+  const currentRole = currentRoleId
+    ? guild.roles.cache.get(currentRoleId)
+    : null;
+  const currentName = currentRole
+    ? roleDisplayName(currentRole)
+    : "your FG role";
+  await interaction.reply({
+    embeds: [
+      wildEmbed(
+        "Switch main FG role",
+        `Make ${roleDisplayName(role)} your main FG role?\nYour messages and VC time will count toward ${roleDisplayName(role)} from now on. ${currentName}'s points stay with ${currentName} — points never move.`,
+      ),
+    ],
+    components: [buildDecisionButtons("fg-main")],
+    ephemeral: true,
+    allowedMentions: { parse: [] },
+    // Confirmation with a live collector: never auto-delete.
+    [WILD_KEEP_REPLY]: true,
+  } as Parameters<ChatInputCommandInteraction["reply"]>[0]);
+  const confirm = await interaction.fetchReply();
+  const collector = confirm.createMessageComponentCollector({
+    componentType: ComponentType.Button,
+    time: SHARE_TIMEOUT_MS,
+  });
+
+  let finishing = false;
+  collector.on("collect", async (button) => {
+    if (button.customId !== "fg-main:yes" && button.customId !== "fg-main:no") {
+      await button.deferUpdate().catch(() => undefined);
+      return;
+    }
+    if (button.user.id !== interaction.user.id) {
+      await button
+        .reply({
+          embeds: [wildMessageEmbed("This confirmation isn't for you.")],
+          ephemeral: true,
+        })
+        .catch(() => undefined);
+      return;
+    }
+    if (finishing) {
+      await button.deferUpdate().catch(() => undefined);
+      return;
+    }
+    finishing = true;
+    try {
+      if (button.customId === "fg-main:no") {
+        await button.update({
+          embeds: [
+            wildMessageEmbed(
+              `Nothing changed — your main FG role is still ${currentName}.`,
+            ),
+          ],
+          components: [],
+          allowedMentions: { parse: [] },
+        });
+      } else {
+        // Re-check at click time: they may have dropped the role
+        // since the confirm went out.
+        const freshMember = await fetchMemberFresh(guild, interaction.user.id);
+        if (!freshMember || !freshMember.roles.cache.has(role.id)) {
+          await button.update({
+            embeds: [
+              wildMessageEmbed(
+                `You don't hold ${roleDisplayName(role)} anymore, so your main didn't change.`,
+              ),
+            ],
+            components: [],
+            allowedMentions: { parse: [] },
+          });
+        } else {
+          const next = store.get(guild.id);
+          next.fgMains[interaction.user.id] = role.id;
+          try {
+            await store.set(guild.id, next);
+            await button.update({
+              embeds: [
+                wildMessageEmbed(
+                  `Your main FG role is now ${roleDisplayName(role)}. Your stats count toward ${roleDisplayName(role)}.`,
+                ),
+              ],
+              components: [],
+              allowedMentions: { parse: [] },
+            });
+          } catch {
+            await button.update({
+              embeds: [
+                wildMessageEmbed("The bot couldn't save that change. Try again."),
+              ],
+              components: [],
+              allowedMentions: { parse: [] },
+            });
+          }
+        }
+      }
+    } catch {
+      if (!button.replied && !button.deferred) {
+        await button
+          .reply({
+            embeds: [wildMessageEmbed("The bot couldn't finish that.")],
+            ephemeral: true,
+          })
+          .catch(() => undefined);
+      }
+    }
+    collector.stop("answered");
+  });
+
+  collector.on("end", async (_collected, reason) => {
+    if (reason !== "time") return;
+    await confirm
+      .edit({
+        embeds: [
+          wildMessageEmbed(
+            `Main switch expired — your main FG role is still ${currentName}.`,
+          ),
+        ],
+        components: [buildDecisionButtons("fg-main", true)],
+        allowedMentions: { parse: [] },
+      })
+      .catch(() => undefined);
+  });
+}
+
+/** One-line summary of a rotation, for the reply. Plain names, no pings. */
+function vcRotationSummary(result: FgVcRotationResult): string {
+  const lines = ["FG voice channels rotated."];
+  const names = (changes: Array<{ roleName: string }>) =>
+    changes.map((change) => change.roleName).join(", ");
+  if (result.created.length > 0) lines.push(`Created: ${names(result.created)}`);
+  if (result.deleted.length > 0) lines.push(`Removed: ${names(result.deleted)}`);
+  if (result.renamed.length > 0) lines.push(`Renamed: ${names(result.renamed)}`);
+  if (result.skipped.length > 0) {
+    lines.push(
+      `Skipped: ${result.skipped.map((entry) => `${entry.roleName} (${entry.reason})`).join(", ")}`,
+    );
+  }
+  if (
+    result.created.length === 0 &&
+    result.deleted.length === 0 &&
+    result.renamed.length === 0 &&
+    result.skipped.length === 0
+  ) {
+    lines.push("No changes — no FG role has activity in the last 7 days.");
+  }
+  return lines.join("\n");
+}
+
+function vcSetupSummary(result: FgVcSetupResult): string {
+  const lines = [
+    `FG voice channels are on in ${result.categoryName ?? "FG VCs"}. The top 7 FG roles by last-7-days activity get a voice channel, re-decided weekly.`,
+  ];
+  lines.push(
+    result.cleaned.length > 0
+      ? `Cleaned up: ${result.cleaned.join(", ")}`
+      : "Cleaned up: nothing — no voice channels were named after an FG role.",
+  );
+  if (result.rotation) lines.push(vcRotationSummary(result.rotation));
+  return lines.join("\n");
+}
+
+async function handleVcCommand(
+  interaction: ChatInputCommandInteraction,
+  store: ConfigStore,
+  activity: ActivityStore,
+): Promise<void> {
+  // Admin-gated exactly like /fg base: owner, staff admin role, or
+  // literal Manage Server. Unauthorised callers are silently ignored.
+  if (!(await requireManageServer(interaction))) return;
+  const guild = interaction.guild!;
+  const action = interaction.options.getSubcommand();
+  // Creating/deleting channels can take longer than Discord's
+  // 3-second slash window — defer first (slash), reply by edit.
+  // The prefix fake has no deferReply, so this is a no-op there.
+  let deferred = false;
+  if (typeof interaction.deferReply === "function") {
+    await interaction.deferReply({ ephemeral: true });
+    deferred = true;
+  }
+  const vcReply = async (content: string, isError = false): Promise<void> => {
+    if (deferred) {
+      if (isError) {
+        await interaction.followUp({
+          embeds: [wildMessageEmbed(content)],
+          ephemeral: true,
+          [WILD_ERROR_REPLY]: true,
+        } as Parameters<ChatInputCommandInteraction["followUp"]>[0]);
+      } else {
+        await interaction.editReply({ embeds: [wildMessageEmbed(content)] });
+      }
+    } else {
+      await replyText(interaction, content, isError);
+    }
+  };
+
+  if (action === "off") {
+    await disableFgVcs(store, guild.id);
+    await vcReply(
+      "Weekly FG voice channel rotation is off. The existing voice channels were left in place.",
+      false,
+    );
+    return;
+  }
+  if (action === "rotate") {
+    const result = await rotateFgVcs(guild, store, activity);
+    if (!result.ok) {
+      await vcReply(result.error ?? "The rotation couldn't run.", true);
+      return;
+    }
+    await vcReply(vcRotationSummary(result), false);
+    return;
+  }
+  if (action === "setup") {
+    const category = interaction.options.getChannel("category");
+    const result = await setupFgVcs(
+      guild,
+      store,
+      activity,
+      category ? category.id : null,
+    );
+    if (!result.ok) {
+      await vcReply(result.error ?? "Setup couldn't run.", true);
+      return;
+    }
+    await vcReply(vcSetupSummary(result), false);
+    return;
+  }
+  await vcReply("Use /help fg to see FG commands.", true);
+}
+
 export async function handleFgCommand(
   interaction: ChatInputCommandInteraction,
   store: ConfigStore,
+  activity: ActivityStore = new ActivityStore(),
 ): Promise<void> {
   if (interaction.commandName !== "fg") return;
   if (!interaction.guild) {
@@ -2150,6 +3179,10 @@ export async function handleFgCommand(
   const action = interaction.options.getSubcommand();
   if (group === "auth") {
     await handleAuthCommand(interaction, store, action);
+    return;
+  }
+  if (group === "vc") {
+    await handleVcCommand(interaction, store, activity);
     return;
   }
   switch (action) {
@@ -2188,6 +3221,15 @@ export async function handleFgCommand(
       return;
     case "share":
       await handleShareCommand(interaction, store);
+      return;
+    case "top":
+      await handleTopCommand(interaction, store, activity);
+      return;
+    case "me":
+      await handleMeCommand(interaction, store, activity);
+      return;
+    case "main":
+      await handleMainCommand(interaction, store);
       return;
     default:
       await replyText(interaction, "Use /help fg to see FG commands.");

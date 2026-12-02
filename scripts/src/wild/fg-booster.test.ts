@@ -8,6 +8,7 @@ import {
   PermissionsBitField,
 } from "discord.js";
 import { ConfigStore, GuildSettings } from "./config-store.js";
+import { ActivityStore } from "./activity.js";
 import { handleFgCommand, parseFgColor } from "./fg-booster.js";
 import { ADMIN_ROLE_IDS } from "./authorization.js";
 
@@ -37,6 +38,29 @@ function makeButton(customId: string, userId: string) {
     deferred: false,
     replies: [] as Reply[],
     updates: [] as Reply[],
+    // The share-accept main chooser is sent as a follow-up from the
+    // approve button, with its own collector — same fake-collector
+    // pattern as createInteraction above.
+    followUps: [] as Reply[],
+    followUpEdits: [] as Reply[],
+    followUpCollectorHandlers: {} as Record<
+      string,
+      Array<(...args: unknown[]) => unknown>
+    >,
+    followUpCollector: {
+      on: (event: string, fn: (...args: unknown[]) => unknown) => {
+        ((button.followUpCollectorHandlers[event] ??= []).push(fn));
+      },
+      stop: (_reason?: string) => {},
+      fireCollect: async (choice: unknown) => {
+        for (const fn of button.followUpCollectorHandlers.collect ?? [])
+          await fn(choice);
+      },
+      fireEnd: async (reason: string) => {
+        for (const fn of button.followUpCollectorHandlers.end ?? [])
+          await fn(undefined, reason);
+      },
+    },
     reply: async (options: Reply) => {
       button.replied = true;
       button.replies.push(options);
@@ -47,6 +71,16 @@ function makeButton(customId: string, userId: string) {
     },
     deferUpdate: async () => {
       button.deferred = true;
+    },
+    followUp: async (options: Reply) => {
+      button.followUps.push(options);
+      return {
+        edits: [] as Reply[],
+        edit: async (editOptions: Reply) => {
+          button.followUpEdits.push(editOptions);
+        },
+        createMessageComponentCollector: () => button.followUpCollector,
+      };
     },
   };
   return button;
@@ -75,6 +109,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     blacklist: {},
     logChannelId: null,
     enforcementEnabled: true,
+    fgVcChannels: {},
+    fgVcCategoryId: null,
+    fgVcEnabled: false,
+    fgVcLastRotationMs: null,
+    fgMains: {},
     ...partial,
   };
 }
@@ -1002,7 +1041,7 @@ test("/fg create rejects a second FG role for the same target", async () => {
   // A functional error still replies — only authorisation failures
   // are silently ignored.
   assert.deepEqual(defers, []);
-  assert.match(replyTextOf(replies[0]), /already have an FG role/i);
+  assert.match(replyTextOf(replies[0]), /already own an FG role/i);
 });
 
 test("/fg create errors when no base role is set", async () => {
@@ -1170,7 +1209,7 @@ test("/fg add refuses a role that is already an FG role", async () => {
   assert.match(replyTextOf(replies[0]), /already an FG role/i);
 });
 
-test("/fg add refuses a target who already holds a different FG role", async () => {
+test("/fg add refuses a target who already owns an FG role", async () => {
   const config = createStore(
     makeSettings({
       allowedUserIds: [MEMBER_ID],
@@ -1204,7 +1243,7 @@ test("/fg add refuses a target who already holds a different FG role", async () 
 
   assert.equal(config.getSettings().fgRoleOwners[EXISTING_ROLE_ID], undefined);
   assert.deepEqual(addedByMember.get(OTHER_ID), []);
-  assert.match(replyTextOf(replies[0]), /already have an FG role/i);
+  assert.match(replyTextOf(replies[0]), /already own an FG role/i);
 });
 
 test("/fg add refuses the base role, @everyone, and managed roles", async () => {
@@ -1669,14 +1708,17 @@ test("/fg share swallows a failing deferUpdate on a stray button press", async (
 });
 
 test("/fg share error after the defer goes out as an ephemeral follow-up", async () => {
-  // The target already holds an FG role: the error must be an
-  // ephemeral follow-up, not a fresh reply (which would throw
-  // "already acknowledged" once the interaction is deferred).
-  const config = createStore(fgOwnedSettings());
+  // The caller owns no FG role and is authorised for none: the
+  // error must be an ephemeral follow-up, not a fresh reply (which
+  // would throw "already acknowledged" once the interaction is
+  // deferred).
+  const config = createStore(
+    makeSettings({ allowedUserIds: [MEMBER_ID], fgBaseRoleId: BASE_ROLE_ID }),
+  );
   const fgRole = makeRole(FG_ROLE_ID, "My FG", 9);
   const { guild } = createGuild({
     roles: [fgRole],
-    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+    memberRoleIds: { [MEMBER_ID]: [], [OTHER_ID]: [] },
   });
   const { interaction, defers, replies, followUps, editReplies } =
     createInteraction({ action: "share", memberId: OTHER_ID });
@@ -1689,7 +1731,7 @@ test("/fg share error after the defer goes out as an ephemeral follow-up", async
   assert.equal(followUps.length, 1);
   assert.equal(followUps[0].ephemeral, true);
   const error = followUps[0].embeds?.[0]?.toJSON() as { description?: string };
-  assert.match(error.description ?? "", /already have an FG role/i);
+  assert.match(error.description ?? "", /aren't authorised to share an FG role/i);
 });
 
 test("/fg remove timeout keeps the role", async () => {
@@ -2317,25 +2359,13 @@ test("/fg cleanup deletes the role when the owner fetch is a 10007 Unknown Membe
 });
 
 test("/fg share errors are ephemeral plain text", async () => {
-  const config = createStore(
-    makeSettings({
-      allowedUserIds: [MEMBER_ID],
-      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
-      fgRoles: {
-        [FG_ROLE_ID]: {
-          assignUserIds: [],
-          assignRoleIds: [],
-          shareUserIds: [],
-          shareRoleIds: [],
-        },
-      },
-    }),
-  );
+  const config = createStore(fgOwnedSettings());
   const { guild } = createGuild({
     roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
-    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [] },
+    // The target can't be fetched: error path, no offer, no collector.
+    fetchMemberErrors: { [OTHER_ID]: new Error("Service Unavailable") },
   });
-  // Target already has the role: error path, no offer, no collector.
   const { interaction, replies, defers, followUps } = createInteraction({
     action: "share",
     memberId: OTHER_ID,
@@ -2347,7 +2377,7 @@ test("/fg share errors are ephemeral plain text", async () => {
   assert.equal(followUps.length, 1);
   assert.equal(followUps[0].ephemeral, true);
   assert.equal(followUps[0].embeds?.length, 1);
-  assert.match(replyTextOf(followUps[0]), /already have an FG role/i);
+  assert.match(replyTextOf(followUps[0]), /need to be members of this server/i);
 });
 
 test("/fg share rejects a caller who has no FG role to share", async () => {
@@ -3072,10 +3102,16 @@ test("/fg members lists members with the owner first, plain names, no mentions",
     },
   });
   for (const id of [MEMBER_ID, OTHER_ID, thirdId]) getMember(id);
-  const { interaction, replies } = createInteraction({ action: "members" });
+  const { interaction, defers, editReplies } = createInteraction({
+    action: "members",
+  });
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
-  const embed = replies[0].embeds?.[0]?.toJSON() as {
+  // The list comes from a full-server member fetch, so the command
+  // defers first (ephemeral) and the list arrives as an edit — never
+  // a plain reply, which would expire on the 3-second window.
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  const embed = editReplies[0].embeds?.[0]?.toJSON() as {
     title?: string;
     description?: string;
   };
@@ -3105,9 +3141,14 @@ test("/fg members with only the owner says so in one line", async () => {
     memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
   });
   getMember(MEMBER_ID);
-  const { interaction, replies } = createInteraction({ action: "members" });
+  const { interaction, defers, editReplies } = createInteraction({
+    action: "members",
+  });
   await handleFgCommand(withGuild(guild, interaction), config.store);
-  const embed = replies[0].embeds?.[0]?.toJSON() as { description?: string };
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  const embed = editReplies[0].embeds?.[0]?.toJSON() as {
+    description?: string;
+  };
   assert.equal(embed.description, "Only Alex holds My FG.");
 });
 
@@ -3139,9 +3180,14 @@ test("/fg members caps at 25 names with a +N more line", async () => {
   });
   getMember(MEMBER_ID);
   for (const id of holderIds) getMember(id);
-  const { interaction, replies } = createInteraction({ action: "members" });
+  const { interaction, defers, editReplies } = createInteraction({
+    action: "members",
+  });
   await handleFgCommand(withGuild(guild, interaction), config.store);
-  const embed = replies[0].embeds?.[0]?.toJSON() as { description?: string };
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  const embed = editReplies[0].embeds?.[0]?.toJSON() as {
+    description?: string;
+  };
   const lines = (embed.description ?? "").split("\n");
   assert.equal(lines.length, 26);
   assert.equal(lines[0], "Alex — Owner");
@@ -3168,12 +3214,13 @@ test("/fg members works for an authorised sharer who does not own the role", asy
     memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
   });
   getMember(MEMBER_ID);
-  const { interaction, replies } = createInteraction({
+  const { interaction, defers, editReplies } = createInteraction({
     action: "members",
     userId: OTHER_ID,
   });
   await handleFgCommand(withGuild(guild, interaction), config.store);
-  const embed = replies[0].embeds?.[0]?.toJSON() as { title?: string };
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  const embed = editReplies[0].embeds?.[0]?.toJSON() as { title?: string };
   assert.equal(embed.title, "Members of My FG");
 });
 
@@ -3195,12 +3242,67 @@ test("/fg members errors for a caller with no FG role to report on", async () =>
     roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
     memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
   });
-  const { interaction, replies } = createInteraction({
+  const { interaction, defers, followUps } = createInteraction({
     action: "members",
     userId: OTHER_ID,
   });
   await handleFgCommand(withGuild(guild, interaction), config.store);
-  assert.match(replyTextOf(replies[0]), /aren't authorised to share an FG role/i);
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  assert.match(replyTextOf(followUps[0]), /aren't authorised to share an FG role/i);
+});
+
+test("/fg members defers before the slow full-server member fetch", async () => {
+  // Regression test for the members timeout: the list needs a
+  // full-server fetch, which outlasts Discord's 3-second slash
+  // window — so the defer must come before any fetch, not after.
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  const { interaction, defers, editReplies } = createInteraction({
+    action: "members",
+  });
+  const order: string[] = [];
+  const fetchImpl = guild.members.fetch as (
+    arg?: string | { user?: string },
+  ) => Promise<unknown>;
+  (guild.members as unknown as { fetch: unknown }).fetch = (async (
+    arg?: string | { user?: string },
+  ) => {
+    const result = await fetchImpl(arg);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    order.push("fetch-done");
+    return result;
+  }) as typeof fetchImpl;
+  const deferImpl = interaction.deferReply;
+  (interaction as unknown as { deferReply: unknown }).deferReply = (async (
+    options?: { ephemeral?: boolean },
+  ) => {
+    order.push("defer");
+    return deferImpl(options);
+  }) as typeof deferImpl;
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(order[0], "defer");
+  assert.deepEqual(defers, [{ ephemeral: true }]);
+  assert.equal(editReplies.length, 1);
+  const embed = editReplies[0].embeds?.[0]?.toJSON() as { title?: string };
+  assert.equal(embed.title, "Members of My FG");
 });
 
 test("/fg share accept DMs the FG owner when someone else shares their role", async () => {
@@ -3435,7 +3537,7 @@ test("/fg share errors when the caller can share more than one FG role", async (
   assert.match(replyTextOf(followUps[0]), new RegExp(`<@&${SECOND_FG_ROLE_ID}>`));
 });
 
-test("/fg share refuses a target who already holds a different FG role", async () => {
+test("/fg share to a target who already holds a different FG role sends the offer", async () => {
   const config = createStore(
     makeSettings({
       fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID, [SECOND_FG_ROLE_ID]: OWNER_ID },
@@ -3466,21 +3568,27 @@ test("/fg share refuses a target who already holds a different FG role", async (
       [targetId]: [SECOND_FG_ROLE_ID],
     },
   });
-  const { interaction, replies, defers, followUps } = createInteraction({
+  const { interaction, replies, defers, editReplies, followUps } = createInteraction({
     action: "share",
     memberId: targetId,
   });
 
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
+  // Holding another FG role no longer blocks the share: the offer
+  // goes out, and the accept step offers a main chooser.
   assert.equal(defers.length, 1);
   assert.equal(replies.length, 0);
-  assert.equal(followUps.length, 1);
-  assert.equal(followUps[0].ephemeral, true);
-  assert.match(replyTextOf(followUps[0]), /already have an FG role/i);
+  assert.equal(followUps.length, 0);
+  assert.equal(editReplies.length, 1);
+  assert.equal(editReplies[0].content, `<@${targetId}>`);
+  assert.match(
+    offerEmbedDescription(editReplies[0]) ?? "",
+    new RegExp(`<@&${FG_ROLE_ID}>`),
+  );
 });
 
-test("/fg share refuses at accept time when the target gained an FG role", async () => {
+test("/fg share accept succeeds when the target gained an FG role after the offer", async () => {
   const config = createStore(
     makeSettings({
       fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID, [SECOND_FG_ROLE_ID]: OWNER_ID },
@@ -3528,20 +3636,167 @@ test("/fg share refuses at accept time when the target gained an FG role", async
   const approve = makeButton("fg-share:approve", targetId);
   await collector.fireCollect(approve);
 
-  assert.match(buttonTextOf(approve), /already has an FG role/i);
+  // The accept succeeds anyway now: the target holds both roles, and
+  // the main chooser fires because they already had a main (the
+  // other FG role, by fallback).
   assert.equal(
     (
       getMember(targetId)!.roles as {
         cache: { has: (id: string) => boolean };
       }
     ).cache.has(FG_ROLE_ID),
-    false,
+    true,
+  );
+  assert.equal(approve.followUps.length, 1);
+  assert.equal(approve.followUps[0].ephemeral, true);
+  assert.match(embedTitleOf(approve.followUps[0]), /Choose your main FG role/i);
+  assert.match(
+    embedDescriptionOf(approve.followUps[0]),
+    /Which one should your stats count toward/i,
   );
 });
 
-test("/fg create refuses a target who holds a shared FG role", async () => {
-  // OTHER_ID holds FG_ROLE_ID (owned by someone else) — holding any FG
-  // role, owned or shared, blocks a new one.
+// Share-accept main chooser (Part B)
+// ---------------------------------------------------------------------------
+
+/**
+ * Run a full /fg share offer from MEMBER_ID (owner of "My FG") to a
+ * target, and have the target tap Approve. The target starts holding
+ * the given roles (default: "Other FG").
+ */
+async function shareAndApprove(options: { targetRoleIds?: string[] } = {}) {
+  const targetId = "444444444444444444";
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID, [SECOND_FG_ROLE_ID]: OWNER_ID },
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess(), [SECOND_FG_ROLE_ID]: fgRoleAccess() },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [
+      makeRole(FG_ROLE_ID, "My FG", 9),
+      makeRole(SECOND_FG_ROLE_ID, "Other FG", 8),
+    ],
+    memberRoleIds: {
+      [MEMBER_ID]: [FG_ROLE_ID],
+      [targetId]: options.targetRoleIds ?? [SECOND_FG_ROLE_ID],
+    },
+  });
+  const { interaction, collector } = createInteraction({
+    action: "share",
+    memberId: targetId,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+  const approve = makeButton("fg-share:approve", targetId);
+  await collector.fireCollect(approve);
+  return { config, guild, getMember, targetId, approve };
+}
+
+test("/fg share accept fires the main chooser when the acceptor already had a main", async () => {
+  const { approve, targetId, getMember, config } = await shareAndApprove();
+
+  // The role landed, and the chooser popped up as a private
+  // follow-up — it never pings anyone.
+  assert.equal(
+    (getMember(targetId)!.roles as { cache: { has: (id: string) => boolean } }).cache.has(FG_ROLE_ID),
+    true,
+  );
+  assert.equal(approve.followUps.length, 1);
+  assert.equal(approve.followUps[0].ephemeral, true);
+  assert.equal(approve.followUps[0].content, undefined);
+  const embed = approve.followUps[0].embeds?.[0]?.toJSON() as {
+    title?: string;
+    description?: string;
+  };
+  assert.equal(embed.title, "Choose your main FG role");
+  assert.match(embed.description ?? "", /You accepted My FG/);
+  assert.match(embed.description ?? "", /You already main Other FG/);
+  assert.match(embed.description ?? "", /Which one should your stats count toward/);
+  const row = approve.followUps[0].components?.[0]?.toJSON() as {
+    components?: Array<{ custom_id?: string; label?: string }>;
+  };
+  assert.deepEqual(
+    (row.components ?? []).map((button) => [button.custom_id, button.label]),
+    [
+      ["fg-main-choose:new", "Main My FG"],
+      ["fg-main-choose:keep", "Keep Other FG"],
+    ],
+  );
+  // Nothing is decided yet: the stored main is still unset.
+  assert.equal(config.getSettings().fgMains[targetId], undefined);
+});
+
+test("/fg share chooser Yes mains the new role", async () => {
+  const { approve, targetId, config } = await shareAndApprove();
+
+  const choice = makeButton("fg-main-choose:new", targetId);
+  await approve.followUpCollector.fireCollect(choice);
+
+  assert.match(buttonTextOf(choice), /Your main FG role is now My FG/i);
+  assert.match(buttonTextOf(choice), /Your stats count toward My FG/i);
+  assert.equal(config.getSettings().fgMains[targetId], FG_ROLE_ID);
+});
+
+test("/fg share chooser Keep keeps the old main", async () => {
+  const { approve, targetId, config } = await shareAndApprove();
+
+  const choice = makeButton("fg-main-choose:keep", targetId);
+  await approve.followUpCollector.fireCollect(choice);
+
+  assert.match(buttonTextOf(choice), /Your main FG role stays Other FG/i);
+  assert.match(buttonTextOf(choice), /Your stats count toward Other FG/i);
+  assert.equal(config.getSettings().fgMains[targetId], SECOND_FG_ROLE_ID);
+});
+
+test("/fg share chooser timeout keeps the old main", async () => {
+  const { approve, targetId, config } = await shareAndApprove();
+
+  await approve.followUpCollector.fireEnd("time");
+
+  assert.equal(approve.followUpEdits.length, 1);
+  const edit = approve.followUpEdits[0].embeds?.[0]?.toJSON() as {
+    description?: string;
+  };
+  assert.match(edit.description ?? "", /expired.*still Other FG/i);
+  const row = approve.followUpEdits[0].components?.[0]?.toJSON() as {
+    components?: Array<{ disabled?: boolean }>;
+  };
+  assert.ok((row.components ?? []).every((button) => button.disabled));
+  // Stored main untouched — the effective main is still the other
+  // role by fallback.
+  assert.equal(config.getSettings().fgMains[targetId], undefined);
+});
+
+test("/fg share chooser rejects another user's click", async () => {
+  const { approve, targetId, config } = await shareAndApprove();
+
+  const stranger = makeButton("fg-main-choose:new", OTHER_ID);
+  await approve.followUpCollector.fireCollect(stranger);
+  assert.equal(stranger.replies.length, 1);
+  const replyEmbed = stranger.replies[0].embeds?.[0]?.toJSON() as {
+    description?: string;
+  };
+  assert.match(replyEmbed.description ?? "", /isn't for you/i);
+  assert.equal(config.getSettings().fgMains[targetId], undefined);
+
+  // The chooser is still open for the acceptor afterwards.
+  const choice = makeButton("fg-main-choose:new", targetId);
+  await approve.followUpCollector.fireCollect(choice);
+  assert.match(buttonTextOf(choice), /Your main FG role is now My FG/i);
+  assert.equal(config.getSettings().fgMains[targetId], FG_ROLE_ID);
+});
+
+test("/fg share accept auto-mains a first FG role with no chooser", async () => {
+  const { approve, targetId, config } = await shareAndApprove({ targetRoleIds: [] });
+
+  assert.equal(config.getSettings().fgMains[targetId], FG_ROLE_ID);
+  assert.equal(approve.followUps.length, 0);
+});
+
+test("/fg create allows a target who only holds a shared FG role", async () => {
+  // OTHER_ID holds FG_ROLE_ID (owned by someone else) — holding a
+  // shared role no longer blocks a new owned one. Only OWNING an FG
+  // role blocks create.
   const config = createStore(
     makeSettings({
       allowedUserIds: [MEMBER_ID],
@@ -3557,7 +3812,7 @@ test("/fg create refuses a target who holds a shared FG role", async () => {
       },
     }),
   );
-  const { guild, createdRoles } = createGuild({
+  const { guild, createdRoles, addedByMember } = createGuild({
     roles: [makeRole(BASE_ROLE_ID, "FG Base", 10), makeRole(FG_ROLE_ID, "My FG", 9)],
     memberRoleIds: { [OTHER_ID]: [FG_ROLE_ID] },
   });
@@ -3567,11 +3822,1032 @@ test("/fg create refuses a target who holds a shared FG role", async () => {
     strings: { name: "Second FG" },
   });
 
+  const restoreFetch = stubAvatarFetch(solidPng(0, 0, 255));
+  try {
+    await handleFgCommand(withGuild(guild, interaction), config.store);
+  } finally {
+    restoreFetch();
+  }
+
+  assert.equal(createdRoles.length, 1);
+  assert.deepEqual(defers, []);
+  assert.match(replyTextOf(replies[0]), /created/i);
+  assert.equal(addedByMember.get(OTHER_ID)?.length, 1);
+  // No auto-main: this was not their first FG role (they already
+  // held the shared one), so the stored main stays unset and their
+  // effective main remains the shared role by fallback.
+  assert.equal(
+    config.getSettings().fgMains[OTHER_ID],
+    undefined,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// /fg main + holding + main repair (Parts B and C)
+// ---------------------------------------------------------------------------
+
+/**
+ * MEMBER_ID holds "My FG" and "Other FG" (owns "Other FG"), with
+ * "My FG" as their stored main.
+ */
+function mainSettings(extra: Partial<GuildSettings> = {}): GuildSettings {
+  return makeSettings({
+    fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID, [SECOND_FG_ROLE_ID]: MEMBER_ID },
+    fgRoles: { [FG_ROLE_ID]: fgRoleAccess(), [SECOND_FG_ROLE_ID]: fgRoleAccess() },
+    fgMains: { [MEMBER_ID]: FG_ROLE_ID },
+    ...extra,
+  });
+}
+
+function mainGuild() {
+  return createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9), makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID, SECOND_FG_ROLE_ID] },
+  });
+}
+
+test("/fg main switch asks with an embed and Yes switches the main", async () => {
+  const config = createStore(mainSettings());
+  const { guild } = mainGuild();
+  const { interaction, replies, collector } = createInteraction({
+    action: "main",
+    strings: { name: "Other FG" },
+  });
+
   await handleFgCommand(withGuild(guild, interaction), config.store);
 
-  assert.equal(createdRoles.length, 0);
-  // A functional error still replies — only authorisation failures
-  // are silently ignored.
-  assert.deepEqual(defers, []);
-  assert.match(replyTextOf(replies[0]), /already have an FG role/i);
+  assert.equal(replies.length, 1);
+  const embed = replies[0].embeds?.[0]?.toJSON() as {
+    title?: string;
+    description?: string;
+  };
+  assert.equal(embed.title, "Switch main FG role");
+  // The stats note names the new role and says the old role's
+  // points stay put.
+  assert.match(embed.description ?? "", /Make Other FG your main FG role/);
+  assert.match(embed.description ?? "", /count toward Other FG from now on/);
+  assert.match(embed.description ?? "", /My FG's points stay with My FG/);
+  assert.match(embed.description ?? "", /points never move/i);
+  const row = replies[0].components?.[0]?.toJSON() as {
+    components?: Array<{ custom_id?: string }>;
+  };
+  assert.deepEqual(
+    (row.components ?? []).map((button) => button.custom_id),
+    ["fg-main:yes", "fg-main:no"],
+  );
+
+  const yes = makeButton("fg-main:yes", MEMBER_ID);
+  await collector.fireCollect(yes);
+  assert.match(buttonTextOf(yes), /Your main FG role is now Other FG/i);
+  assert.match(buttonTextOf(yes), /Your stats count toward Other FG/i);
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], SECOND_FG_ROLE_ID);
+});
+
+test("/fg main switch No keeps the main", async () => {
+  const config = createStore(mainSettings());
+  const { guild } = mainGuild();
+  const { interaction, collector } = createInteraction({
+    action: "main",
+    strings: { name: "Other FG" },
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  const no = makeButton("fg-main:no", MEMBER_ID);
+  await collector.fireCollect(no);
+  assert.match(buttonTextOf(no), /Nothing changed.*still My FG/i);
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], FG_ROLE_ID);
+});
+
+test("/fg main switch timeout keeps the main", async () => {
+  const config = createStore(mainSettings());
+  const { guild } = mainGuild();
+  const { interaction, collector, offerEdits } = createInteraction({
+    action: "main",
+    strings: { name: "Other FG" },
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  await collector.fireEnd("time");
+  assert.equal(offerEdits.length, 1);
+  const edit = offerEdits[0].embeds?.[0]?.toJSON() as { description?: string };
+  assert.match(edit.description ?? "", /expired.*still My FG/i);
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], FG_ROLE_ID);
+});
+
+test("/fg main switch rejects another user's button press", async () => {
+  const config = createStore(mainSettings());
+  const { guild } = mainGuild();
+  const { interaction, collector } = createInteraction({
+    action: "main",
+    strings: { name: "Other FG" },
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  const stranger = makeButton("fg-main:yes", OTHER_ID);
+  await collector.fireCollect(stranger);
+  assert.equal(stranger.replies.length, 1);
+  const replyEmbed = stranger.replies[0].embeds?.[0]?.toJSON() as {
+    description?: string;
+  };
+  assert.match(replyEmbed.description ?? "", /isn't for you/i);
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], FG_ROLE_ID);
+});
+
+test("/fg main to the current main says so with no buttons", async () => {
+  const config = createStore(mainSettings());
+  const { guild } = mainGuild();
+  const { interaction, replies } = createInteraction({
+    action: "main",
+    strings: { name: "my fg" },
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /My FG is already your main FG role/i);
+  assert.equal(replies[0].components, undefined);
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], FG_ROLE_ID);
+});
+
+test("/fg main to a role the caller does not hold is refused", async () => {
+  const config = createStore(
+    mainSettings({ fgMains: { [MEMBER_ID]: SECOND_FG_ROLE_ID } }),
+  );
+  const { guild } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9), makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+    memberRoleIds: { [MEMBER_ID]: [SECOND_FG_ROLE_ID] },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "main",
+    strings: { name: "My FG" },
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /You don't hold My FG/i);
+});
+
+test("/fg main to an unknown name is refused naming what was typed", async () => {
+  const config = createStore(mainSettings());
+  const { guild } = mainGuild();
+  const { interaction, replies } = createInteraction({
+    action: "main",
+    strings: { name: "No Such Crew" },
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /No FG role called "No Such Crew"/i);
+});
+
+test("/fg main with an ambiguous name lists the matches", async () => {
+  const thirdRoleId = "888888888888888888";
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID, [SECOND_FG_ROLE_ID]: MEMBER_ID, [thirdRoleId]: OTHER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: fgRoleAccess(),
+        [SECOND_FG_ROLE_ID]: fgRoleAccess(),
+        [thirdRoleId]: fgRoleAccess(),
+      },
+      fgMains: { [MEMBER_ID]: FG_ROLE_ID },
+    }),
+  );
+  const { guild } = createGuild({
+    roles: [
+      makeRole(FG_ROLE_ID, "Dupe", 9),
+      makeRole(SECOND_FG_ROLE_ID, "Dupe", 8),
+      makeRole(thirdRoleId, "Other", 7),
+    ],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID, SECOND_FG_ROLE_ID] },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "main",
+    strings: { name: "dupe" },
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /More than one FG role is called "dupe"/i);
+  assert.match(replyTextOf(replies[0]), /Dupe/);
+});
+
+test("/fg add to a holder succeeds and the main stays as-is", async () => {
+  // OTHER_ID holds "My FG" (owned by OWNER_ID) and mains it by
+  // fallback. Adding "Other FG" as their owned role succeeds, and
+  // the main stays on "My FG" — add has no chooser.
+  const config = createStore(
+    makeSettings({
+      allowedUserIds: [MEMBER_ID],
+      fgBaseRoleId: BASE_ROLE_ID,
+      fgRoleOwners: { [FG_ROLE_ID]: OWNER_ID },
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+    }),
+  );
+  const { guild, addedByMember } = createGuild({
+    roles: [
+      makeRole(BASE_ROLE_ID, "FG Base", 10),
+      makeRole(FG_ROLE_ID, "My FG", 9),
+      makeRole(EXISTING_ROLE_ID, "Old Role", 8),
+    ],
+    memberRoleIds: { [MEMBER_ID]: [], [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "add",
+    roleId: EXISTING_ROLE_ID,
+    memberId: OTHER_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(config.getSettings().fgRoleOwners[EXISTING_ROLE_ID], OTHER_ID);
+  assert.deepEqual(addedByMember.get(OTHER_ID), [EXISTING_ROLE_ID]);
+  assert.match(replyTextOf(replies[0]), /is now Sam's FG role/i);
+  assert.equal(config.getSettings().fgMains[OTHER_ID], undefined);
+});
+
+test("/fg add to a member with no FG role auto-mains the added role", async () => {
+  const config = createStore(
+    makeSettings({
+      allowedUserIds: [MEMBER_ID],
+      fgBaseRoleId: BASE_ROLE_ID,
+    }),
+  );
+  const { guild } = createGuild({
+    roles: [
+      makeRole(BASE_ROLE_ID, "FG Base", 10),
+      makeRole(EXISTING_ROLE_ID, "Old Role", 8),
+    ],
+    memberRoleIds: { [MEMBER_ID]: [], [OTHER_ID]: [] },
+  });
+  const { interaction } = createInteraction({
+    action: "add",
+    roleId: EXISTING_ROLE_ID,
+    memberId: OTHER_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(config.getSettings().fgRoleOwners[EXISTING_ROLE_ID], OTHER_ID);
+  assert.equal(config.getSettings().fgMains[OTHER_ID], EXISTING_ROLE_ID);
+});
+
+test("/fg drop of the main role re-mains to the owned held role", async () => {
+  const config = createStore(mainSettings());
+  const { guild } = mainGuild();
+  const { interaction, replies } = createInteraction({ action: "drop" });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  // MEMBER_ID dropped "My FG" (their main); they still hold and own
+  // "Other FG", so the main repairs to it.
+  assert.match(replyTextOf(replies[0]), /dropped/i);
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], SECOND_FG_ROLE_ID);
+});
+
+test("/fg drop of the main role with no other FG role clears the main", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID },
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgMains: { [MEMBER_ID]: FG_ROLE_ID },
+    }),
+  );
+  const { guild } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+  const { interaction } = createInteraction({ action: "drop" });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], undefined);
+});
+
+test("/fg remove repairs every holder's main", async () => {
+  // MEMBER_ID mains "My FG" (owned by OTHER_ID) and also holds their
+  // own "Other FG". Removing "My FG" repairs their main to the owned
+  // held role. THIRD_ID only held "My FG": their main clears.
+  const thirdId = "888888888888888888";
+  const config = createStore(
+    makeSettings({
+      protectedRoleIds: [FG_ROLE_ID],
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID, [SECOND_FG_ROLE_ID]: MEMBER_ID },
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess(), [SECOND_FG_ROLE_ID]: fgRoleAccess() },
+      fgMains: { [MEMBER_ID]: FG_ROLE_ID, [thirdId]: FG_ROLE_ID },
+    }),
+  );
+  const fgRole = makeRole(FG_ROLE_ID, "My FG", 9);
+  const { guild, getMember } = createGuild({
+    roles: [fgRole, makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+    memberRoleIds: {
+      [MEMBER_ID]: [FG_ROLE_ID, SECOND_FG_ROLE_ID],
+      [thirdId]: [FG_ROLE_ID],
+    },
+  });
+  // The repair fetches every member: make sure the holders exist in
+  // the guild before the command runs.
+  getMember(MEMBER_ID);
+  getMember(thirdId);
+  const { interaction, collector } = createInteraction({
+    action: "remove",
+    userId: OTHER_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  const yes = makeButton("fg-remove:yes", OTHER_ID);
+  await collector.fireCollect(yes);
+
+  assert.equal(fgRole.deleted, true);
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], SECOND_FG_ROLE_ID);
+  assert.equal(config.getSettings().fgMains[thirdId], undefined);
+});
+
+test("/fg cleanup repairs mains of removed roles", async () => {
+  // "My FG"'s owner left the server, so cleanup deletes the role.
+  // MEMBER_ID mained it and also holds "Other FG": the main repairs.
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID, [SECOND_FG_ROLE_ID]: MEMBER_ID },
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess(), [SECOND_FG_ROLE_ID]: fgRoleAccess() },
+      fgMains: { [MEMBER_ID]: FG_ROLE_ID },
+    }),
+  );
+  const fgRole = makeRole(FG_ROLE_ID, "My FG", 9);
+  const { guild } = createGuild({
+    roles: [fgRole, makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+    memberRoleIds: {
+      [MEMBER_ID]: [FG_ROLE_ID, SECOND_FG_ROLE_ID],
+      [OTHER_ID]: [],
+    },
+    // OTHER_ID is not in the guild: the mock fetch returns a member
+    // object for any id unless missingMemberIds lists it.
+    missingMemberIds: [OTHER_ID],
+  });
+  const { interaction } = createInteraction({ action: "cleanup" });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(fgRole.deleted, true);
+  assert.equal(config.getSettings().fgMains[MEMBER_ID], SECOND_FG_ROLE_ID);
+});
+
+// /fg top and /fg me (activity)
+// ---------------------------------------------------------------------------
+
+const DAY_MS = 24 * 60 * 60 * 1_000;
+/** Noon UTC today: VC credits seeded from here never cross midnight. */
+const NOON_TODAY = Date.now() - (Date.now() % DAY_MS) + 12 * 60 * 60 * 1_000;
+
+function fgRoleAccess(): GuildSettings["fgRoles"][string] {
+  return { assignUserIds: [], assignRoleIds: [], shareUserIds: [], shareRoleIds: [] };
+}
+
+function embedFieldsOf(reply: Reply): Array<{ name: string; value: string }> {
+  const embed = reply.embeds?.[0]?.toJSON() as
+    | { fields?: Array<{ name: string; value: string }> }
+    | undefined;
+  return embed?.fields ?? [];
+}
+
+function embedDescriptionOf(reply: Reply): string {
+  const embed = reply.embeds?.[0]?.toJSON() as { description?: string } | undefined;
+  return embed?.description ?? "";
+}
+
+function embedTitleOf(reply: Reply): string {
+  const embed = reply.embeds?.[0]?.toJSON() as { title?: string } | undefined;
+  return embed?.title ?? "";
+}
+
+test("/fg top ranks crews by total score with messages and VC shown separately, capped at 10", async () => {
+  const roleIds = Array.from({ length: 12 }, (_, i) => `6000000000000000${String(i).padStart(2, "0")}`);
+  const fgRoles: GuildSettings["fgRoles"] = {};
+  const fgRoleOwners: Record<string, string> = {};
+  const roles = roleIds.map((roleId, i) => {
+    fgRoles[roleId] = fgRoleAccess();
+    fgRoleOwners[roleId] = MEMBER_ID;
+    return makeRole(roleId, `Crew ${i}`, 9);
+  });
+  const config = createStore(makeSettings({ fgRoles, fgRoleOwners }));
+  const { guild } = createGuild({ roles });
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  for (let i = 0; i < 12; i++) {
+    for (let m = 0; m < i; m++) {
+      activity.recordMessage(GUILD_ID, roleIds[i], MEMBER_ID, now, `top-${i}-${m}`);
+    }
+    if (i % 2 === 0) {
+      activity.creditVc(GUILD_ID, roleIds[i], MEMBER_ID, now, now + 60_000);
+    }
+  }
+  const { interaction, replies } = createInteraction({ action: "top" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].ephemeral, true);
+  assert.equal(embedTitleOf(replies[0]), "Top FG roles");
+  const lines = embedDescriptionOf(replies[0]).split("\n");
+  assert.equal(lines.length, 10);
+  // Role 10 leads: 10 messages + 60 VC seconds (2 pts) = 12 points.
+  assert.match(lines[0], /^1\. Crew 10 — 12 pts \(10 messages, 1 min in VC\)$/);
+  assert.match(lines[1], /^2\. Crew 11 — 11 pts \(11 messages, 0 min in VC\)$/);
+  assert.doesNotMatch(embedDescriptionOf(replies[0]), /<@/);
+});
+
+test("/fg top with no activity says so instead of showing an empty board", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild } = createGuild({ roles: [makeRole(FG_ROLE_ID, "My FG", 9)] });
+  const activity = new ActivityStore(null);
+  const { interaction, replies } = createInteraction({ action: "top" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  assert.match(replyTextOf(replies[0]), /No FG activity yet/i);
+});
+
+test("/fg me shows your own card with today, 7-day, and 30-day ranges and your crew rank", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  const seedMessages = (daysAgo: number, count: number) => {
+    for (let i = 0; i < count; i++) {
+      activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - daysAgo * DAY_MS, `me-${daysAgo}-${i}`);
+    }
+  };
+  seedMessages(0, 2);
+  seedMessages(5, 3);
+  seedMessages(20, 4);
+  seedMessages(40, 5);
+  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, now + 120_000);
+  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - 3 * DAY_MS, now - 3 * DAY_MS + 3_600_000);
+  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - 20 * DAY_MS, now - 20 * DAY_MS + 7_200_000);
+
+  const { interaction, replies } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].ephemeral, true);
+  assert.equal(embedTitleOf(replies[0]), "Stats for Alex");
+  const fields = embedFieldsOf(replies[0]);
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  assert.equal(value("FG role"), "My FG");
+  // 14 messages + 182 VC minutes (364 pts) = 378 pts.
+  assert.equal(value("Total"), "378 pts (14 messages, 3h 2m in VC)");
+  assert.equal(value("Rank in crew"), "#1 of 1");
+  assert.equal(value("Today"), "2 messages, 2 min in VC");
+  assert.equal(value("Last 7 days"), "5 messages, 1h 2m in VC");
+  assert.equal(value("Last 30 days"), "9 messages, 3h 2m in VC");
+  assert.doesNotMatch(JSON.stringify(fields), /<@/);
+});
+
+test("/fg me @user shows that person's card, with their rank among the crew", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  getMember(OTHER_ID);
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  for (let i = 0; i < 10; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `rank-me-${i}`);
+  }
+  for (let i = 0; i < 3; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, now, `rank-other-${i}`);
+  }
+  const { interaction, replies } = createInteraction({ action: "me", memberId: OTHER_ID });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+
+  assert.equal(embedTitleOf(replies[0]), "Stats for Sam");
+  const fields = embedFieldsOf(replies[0]);
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  assert.equal(value("Rank in crew"), "#2 of 2");
+  assert.equal(value("Today"), "3 messages, 0 min in VC");
+});
+
+test("/fg me errors plainly when the person holds no FG role", async () => {
+  const config = createStore(makeSettings());
+  const { guild, getMember } = createGuild({ roles: [] });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  const { interaction, replies } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  assert.match(replyTextOf(replies[0]), /don't have an FG role yet/i);
+
+  const other = createInteraction({ action: "me", memberId: OTHER_ID });
+  getMember(OTHER_ID);
+  await handleFgCommand(withGuild(guild, other.interaction), config.store, activity);
+  assert.match(replyTextOf(other.replies[0]), /don't have an FG role to track/i);
+});
+
+test("/fg me with no activity shows zeros and no rank yet", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  const { interaction, replies } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const fields = embedFieldsOf(replies[0]);
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  assert.equal(value("Total"), "0 pts (0 messages, 0 min in VC)");
+  assert.equal(value("Rank in crew"), "Not ranked yet");
+  assert.equal(value("Today"), "0 messages, 0 min in VC");
+});
+
+// ---------------------------------------------------------------------------
+// Cross-role sharing: an FG owner can only share their own role
+// ---------------------------------------------------------------------------
+
+function twoFgSettings(extra: Partial<GuildSettings> = {}): GuildSettings {
+  return makeSettings({
+    fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID, [SECOND_FG_ROLE_ID]: OTHER_ID },
+    fgRoles: {
+      [FG_ROLE_ID]: fgRoleAccess(),
+      [SECOND_FG_ROLE_ID]: fgRoleAccess(),
+    },
+    ...extra,
+  });
+}
+
+test("/fg auth add refuses to authorise an FG owner for someone else's role", async () => {
+  const config = createStore(twoFgSettings());
+  const { guild } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9), makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+  });
+  // MEMBER_ID owns "My FG" and auth-adds OTHER_ID (who owns "Other FG")
+  // for it — refused, even though OTHER_ID owns a role.
+  const { interaction, replies } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: OTHER_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(
+    replyTextOf(replies[0]),
+    /already owns their own FG role, so they can't be authorised to share someone else's/i,
+  );
+  assert.deepEqual(config.getSettings().fgRoleSharers, {});
+});
+
+test("/fg auth add still works for someone who owns no FG role", async () => {
+  const config = createStore(twoFgSettings());
+  const { guild } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9), makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+  });
+  // THIRD_ID owns no FG role: authorising them for "My FG" is fine.
+  const { interaction, replies } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: "888888888888888888",
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /can now share/i);
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [FG_ROLE_ID]: ["888888888888888888"],
+  });
+});
+
+test("/fg auth list hides a sharer who now owns a different FG role", async () => {
+  const config = createStore(
+    twoFgSettings({ fgRoleSharers: { [FG_ROLE_ID]: [OTHER_ID] } }),
+  );
+  const { guild } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9), makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+  });
+  const { interaction, replies } = createInteraction({
+    group: "auth",
+    action: "list",
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  const embed = replies[0].embeds?.[0].toJSON();
+  const value = embed?.fields?.[0]?.value ?? "";
+  assert.ok(value.startsWith("Owner: Alex"));
+  assert.doesNotMatch(value, /Sam/);
+  // The listing is not mutated by the read.
+  assert.deepEqual(config.getSettings().fgRoleSharers, { [FG_ROLE_ID]: [OTHER_ID] });
+});
+
+test("/fg cleanup prunes authorisations for FG owners sharing someone else's role", async () => {
+  const config = createStore(
+    twoFgSettings({ fgRoleSharers: { [FG_ROLE_ID]: [OTHER_ID] } }),
+  );
+  const fgRole = makeRole(FG_ROLE_ID, "My FG", 9);
+  const otherRole = makeRole(SECOND_FG_ROLE_ID, "Other FG", 8);
+  const { guild } = createGuild({ roles: [fgRole, otherRole] });
+  const { interaction, replies } = createInteraction({ action: "cleanup" });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  // Neither role is deleted — only the stale authorisation goes.
+  assert.equal(fgRole.deleted, false);
+  assert.equal(otherRole.deleted, false);
+  assert.deepEqual(config.getSettings().fgRoleSharers, {});
+  assert.match(replyTextOf(replies[0]), /1 authorisation/i);
+});
+
+test("a stale share authorisation cannot complete the accept", async () => {
+  // Alex is listed to share "My FG" and owns nothing, so the offer
+  // goes out. Before the target accepts, Alex becomes the owner of
+  // "Other FG" — the accept re-check must now refuse.
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: {},
+      fgRoleSharers: { [FG_ROLE_ID]: [MEMBER_ID] },
+      fgRoles: {
+        [FG_ROLE_ID]: fgRoleAccess(),
+        [SECOND_FG_ROLE_ID]: fgRoleAccess(),
+      },
+    }),
+  );
+  const fgRole = makeRole(FG_ROLE_ID, "My FG", 9);
+  const { guild, addedByMember } = createGuild({
+    roles: [fgRole, makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+  });
+  const { interaction, collector } = createInteraction({
+    action: "share",
+    memberId: OTHER_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  await config.store.set(GUILD_ID, {
+    ...config.getSettings(),
+    fgRoleOwners: { [SECOND_FG_ROLE_ID]: MEMBER_ID },
+  });
+
+  const approve = makeButton("fg-share:approve", OTHER_ID);
+  await collector.fireCollect(approve);
+
+  assert.deepEqual(addedByMember.get(OTHER_ID), []);
+  assert.equal(approve.updates.length, 1);
+  assert.match(
+    buttonTextOf(approve),
+    /no longer has share access/i,
+  );
+});
+
+// One-role authorisation + the 5-sharer cap (Part A)
+// ---------------------------------------------------------------------------
+
+/** A member who owns no FG role and is authorised for "Other FG". */
+const MOVE_TARGET_ID = "121212121212121212";
+const MOVE_TARGET_NAME = "Casey";
+
+function moveTargetSettings(extra: Partial<GuildSettings> = {}): GuildSettings {
+  return twoFgSettings({
+    fgRoleSharers: { [SECOND_FG_ROLE_ID]: [MOVE_TARGET_ID] },
+    ...extra,
+  });
+}
+
+function moveGuild() {
+  return createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9), makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+    memberDisplayNames: { [MOVE_TARGET_ID]: MOVE_TARGET_NAME },
+  });
+}
+
+test("/fg auth add to a target authed elsewhere shows the move confirm", async () => {
+  const config = createStore(moveTargetSettings());
+  const { guild } = moveGuild();
+  const { interaction, replies, collector, offerEdits } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: MOVE_TARGET_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  // The confirm embed, not a direct add: nothing has changed yet.
+  assert.equal(replies.length, 1);
+  const embed = replies[0].embeds?.[0]?.toJSON() as {
+    title?: string;
+    description?: string;
+  };
+  assert.equal(embed.title, "Move authorisation?");
+  assert.match(embed.description ?? "", /Casey is already authorised to share Other FG/i);
+  assert.match(embed.description ?? "", /authorise them for My FG instead/i);
+  const row = replies[0].components?.[0]?.toJSON() as {
+    components?: Array<{ custom_id?: string; label?: string }>;
+  };
+  assert.deepEqual(
+    (row.components ?? []).map((button) => button.custom_id),
+    ["fg-auth-move:yes", "fg-auth-move:no"],
+  );
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [SECOND_FG_ROLE_ID]: [MOVE_TARGET_ID],
+  });
+  assert.equal(offerEdits.length, 0);
+  assert.ok(collector);
+});
+
+test("/fg auth add move confirm Yes moves the authorisation", async () => {
+  const config = createStore(moveTargetSettings());
+  const { guild } = moveGuild();
+  const { interaction, collector } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: MOVE_TARGET_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  const yes = makeButton("fg-auth-move:yes", MEMBER_ID);
+  await collector.fireCollect(yes);
+
+  assert.match(buttonTextOf(yes), /Casey can now share My FG/i);
+  assert.match(buttonTextOf(yes), /no longer authorised to share Other FG/i);
+  // Old listing gone (empty lists are dropped), new listing present.
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [FG_ROLE_ID]: [MOVE_TARGET_ID],
+  });
+});
+
+test("/fg auth add move confirm No leaves everything unchanged", async () => {
+  const config = createStore(moveTargetSettings());
+  const { guild } = moveGuild();
+  const { interaction, collector } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: MOVE_TARGET_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  const no = makeButton("fg-auth-move:no", MEMBER_ID);
+  await collector.fireCollect(no);
+
+  assert.match(buttonTextOf(no), /still authorised to share Other FG/i);
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [SECOND_FG_ROLE_ID]: [MOVE_TARGET_ID],
+  });
+});
+
+test("/fg auth add move confirm timeout leaves everything unchanged", async () => {
+  const config = createStore(moveTargetSettings());
+  const { guild } = moveGuild();
+  const { interaction, collector, offerEdits } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: MOVE_TARGET_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  await collector.fireEnd("time");
+
+  assert.equal(offerEdits.length, 1);
+  const edit = offerEdits[0].embeds?.[0]?.toJSON() as { description?: string };
+  assert.match(edit.description ?? "", /expired.*nothing changed/i);
+  const row = offerEdits[0].components?.[0]?.toJSON() as {
+    components?: Array<{ disabled?: boolean }>;
+  };
+  assert.ok((row.components ?? []).every((button) => button.disabled));
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [SECOND_FG_ROLE_ID]: [MOVE_TARGET_ID],
+  });
+});
+
+test("/fg auth add move confirm rejects another user's button press", async () => {
+  const config = createStore(moveTargetSettings());
+  const { guild } = moveGuild();
+  const { interaction, collector } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: MOVE_TARGET_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  const stranger = makeButton("fg-auth-move:yes", OTHER_ID);
+  await collector.fireCollect(stranger);
+  assert.equal(stranger.replies.length, 1);
+  const replyEmbed = stranger.replies[0].embeds?.[0]?.toJSON() as {
+    description?: string;
+  };
+  assert.match(replyEmbed.description ?? "", /isn't for you/i);
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [SECOND_FG_ROLE_ID]: [MOVE_TARGET_ID],
+  });
+
+  // The confirmation is still open for the caller afterwards.
+  const yes = makeButton("fg-auth-move:yes", MEMBER_ID);
+  await collector.fireCollect(yes);
+  assert.match(buttonTextOf(yes), /Casey can now share My FG/i);
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [FG_ROLE_ID]: [MOVE_TARGET_ID],
+  });
+});
+
+test("/fg auth add direct add still works when the target is authed nowhere", async () => {
+  const config = createStore(twoFgSettings());
+  const { guild } = moveGuild();
+  const { interaction, replies } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: MOVE_TARGET_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /Casey can now share My FG/i);
+  assert.equal(replies[0].components, undefined);
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [FG_ROLE_ID]: [MOVE_TARGET_ID],
+  });
+});
+
+const CAP_IDS = [
+  "100000000000000001",
+  "100000000000000002",
+  "100000000000000003",
+  "100000000000000004",
+  "100000000000000005",
+  "100000000000000006",
+];
+
+test("/fg auth add refuses a role with 5 authorised sharers", async () => {
+  const config = createStore(
+    twoFgSettings({ fgRoleSharers: { [FG_ROLE_ID]: CAP_IDS.slice(0, 5) } }),
+  );
+  const { guild } = moveGuild();
+  const { interaction, replies } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: MOVE_TARGET_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /My FG already has 5 authorised sharers/i);
+  assert.match(replyTextOf(replies[0]), /Remove one first/i);
+  assert.equal(replies[0].components, undefined);
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [FG_ROLE_ID]: CAP_IDS.slice(0, 5),
+  });
+});
+
+test("/fg auth add to a role with 4 sharers succeeds and makes 5", async () => {
+  const config = createStore(
+    twoFgSettings({ fgRoleSharers: { [FG_ROLE_ID]: CAP_IDS.slice(0, 4) } }),
+  );
+  const { guild } = moveGuild();
+  const { interaction, replies } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: MOVE_TARGET_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /Casey can now share My FG/i);
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [FG_ROLE_ID]: [...CAP_IDS.slice(0, 4), MOVE_TARGET_ID],
+  });
+});
+
+test("/fg auth add cap refusal happens before the move-confirm buttons", async () => {
+  // The role is full AND the target is authed elsewhere: the plain
+  // cap error wins — no confirm embed, no buttons.
+  const config = createStore(
+    moveTargetSettings({ fgRoleSharers: { [FG_ROLE_ID]: CAP_IDS.slice(0, 5), [SECOND_FG_ROLE_ID]: [MOVE_TARGET_ID] } }),
+  );
+  const { guild } = moveGuild();
+  const { interaction, replies } = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: MOVE_TARGET_ID,
+  });
+
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /already has 5 authorised sharers/i);
+  assert.doesNotMatch(replyTextOf(replies[0]), /already authorised to share Other FG/i);
+  assert.equal(replies[0].components, undefined);
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [FG_ROLE_ID]: CAP_IDS.slice(0, 5),
+    [SECOND_FG_ROLE_ID]: [MOVE_TARGET_ID],
+  });
+});
+
+test("/fg auth list still shows 6 grandfathered sharers, and a 7th add is blocked", async () => {
+  const config = createStore(
+    twoFgSettings({ fgRoleSharers: { [FG_ROLE_ID]: CAP_IDS } }),
+  );
+  const { guild } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9), makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+    memberDisplayNames: Object.fromEntries(
+      CAP_IDS.map((id, i) => [id, `Sharer${i + 1}`]),
+    ),
+  });
+  const list = createInteraction({ group: "auth", action: "list" });
+  await handleFgCommand(withGuild(guild, list.interaction), config.store);
+  const embed = list.replies[0].embeds?.[0]?.toJSON() as {
+    fields?: Array<{ value?: string }>;
+  };
+  const value = embed?.fields?.[0]?.value ?? "";
+  for (let i = 1; i <= 6; i++) {
+    assert.match(value, new RegExp(`Sharer${i}`));
+  }
+
+  // The grandfathered list is left alone, but no new adds until
+  // the role is back under 5.
+  const add = createInteraction({
+    group: "auth",
+    action: "add",
+    memberId: MOVE_TARGET_ID,
+  });
+  await handleFgCommand(withGuild(guild, add.interaction), config.store);
+  assert.match(replyTextOf(add.replies[0]), /already has 5 authorised sharers/i);
+  assert.deepEqual(config.getSettings().fgRoleSharers, { [FG_ROLE_ID]: CAP_IDS });
+});
+
+test("/fg me shows the owned FG role when the member holds two", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess(), [SECOND_FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [SECOND_FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9), makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID, SECOND_FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  for (let i = 0; i < 3; i++) {
+    activity.recordMessage(GUILD_ID, SECOND_FG_ROLE_ID, MEMBER_ID, now, `me-owned-${i}`);
+  }
+  const { interaction, replies } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const fields = embedFieldsOf(replies[0]);
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  // The card is for the owned role ("Other FG"), not the first held.
+  assert.equal(value("FG role"), "Other FG");
+  assert.equal(value("Total"), "3 pts (3 messages, 0 min in VC)");
+  assert.equal(value("Today"), "3 messages, 0 min in VC");
+});
+
+test("/fg me shows the lowest held FG role when the member owns none", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess(), [SECOND_FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [SECOND_FG_ROLE_ID]: OTHER_ID },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9), makeRole(SECOND_FG_ROLE_ID, "Other FG", 8)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID, SECOND_FG_ROLE_ID] },
+  });
+  getMember(MEMBER_ID);
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  for (let i = 0; i < 2; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `me-lowest-${i}`);
+  }
+  const { interaction, replies } = createInteraction({ action: "me" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const fields = embedFieldsOf(replies[0]);
+  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
+  // FG_ROLE_ID ("555...") is lower than SECOND_FG_ROLE_ID ("777...").
+  assert.equal(value("FG role"), "My FG");
+  assert.equal(value("Total"), "2 pts (2 messages, 0 min in VC)");
 });

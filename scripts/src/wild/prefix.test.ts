@@ -4,6 +4,7 @@ import { deflateSync } from "node:zlib";
 import { ChannelType, Message, PermissionFlagsBits } from "discord.js";
 import { ConfigStore, GuildSettings } from "./config-store.js";
 import { handlePrefixMessage, parsePrefixMessage } from "./prefix.js";
+import { ActivityStore } from "./activity.js";
 
 const GUILD_ID = "111111111111111111";
 const OWNER_ID = "999999999999999999";
@@ -27,6 +28,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     blacklist: {},
     logChannelId: null,
     enforcementEnabled: true,
+    fgVcChannels: {},
+    fgVcCategoryId: null,
+    fgVcEnabled: false,
+    fgVcLastRotationMs: null,
+    fgMains: {},
     ...partial,
   };
 }
@@ -124,7 +130,7 @@ function createMessage(options: {
   authorId?: string;
   authorIsBot?: boolean;
   guild?: Record<string, unknown> | null;
-  roles?: Array<{ id: string; managed?: boolean; isAdmin?: boolean }>;
+  roles?: Array<{ id: string; name?: string; managed?: boolean; isAdmin?: boolean }>;
   memberRoleIds?: Record<string, string[]>;
 }) {
   const sent: SentMessage[] = [];
@@ -140,7 +146,7 @@ function createMessage(options: {
     (options.roles ?? [{ id: ROLE_ID }]).map((role) => {
       const entry = {
         id: role.id,
-        name: "Role",
+        name: role.name ?? "Role",
         position: 10,
         managed: role.managed ?? false,
         permissions: {
@@ -465,6 +471,20 @@ test("parsePrefixMessage parses mentions, raw ids, and fg color args", () => {
   assert.equal(parsePrefixMessage(",setup"), null);
   assert.equal(parsePrefixMessage("hello"), null);
   assert.equal(parsePrefixMessage(","), null);
+});
+
+test("parsePrefixMessage parses ,main <name> as fg main", () => {
+  const main = parsePrefixMessage(",main My Cool Role");
+  assert.equal(main && "args" in main && main.command, "main");
+  assert.equal(main && "args" in main && main.args.subcommand, "main");
+  assert.equal(main && "args" in main && main.args.strings.name, "My Cool Role");
+  const single = parsePrefixMessage(",main Solo");
+  assert.equal(single && "args" in single && single.args.strings.name, "Solo");
+  const empty = parsePrefixMessage(",main");
+  assert.ok(empty && "error" in empty);
+  assert.match((empty && "error" in empty && empty.error) || "", /Usage: ,main <FG role name>/);
+  const spaces = parsePrefixMessage(",main   Spaced   Name  ");
+  assert.equal(spaces && "args" in spaces && spaces.args.strings.name, "Spaced Name");
 });
 
 test(",guard routes to the same handler as /protect and deletes the command", async () => {
@@ -805,6 +825,141 @@ test(",fg drop gives back a shared FG role", async () => {
   assert.match(sentTextOf(sent[0]), /Dropped <@&/);
 });
 
+test(",main switches the main FG role end-to-end with a Yes/No confirm", async () => {
+  const SECOND_FG_ROLE_ID = "777777777777777777";
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID, [SECOND_FG_ROLE_ID]: USER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+        [SECOND_FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+      fgMains: { [USER_ID]: FG_ROLE_ID },
+    }),
+  );
+  const main = createMessage({
+    content: ",main Second Crew",
+    roles: [
+      { id: FG_ROLE_ID, name: "First Crew" },
+      { id: SECOND_FG_ROLE_ID, name: "Second Crew" },
+    ],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID, SECOND_FG_ROLE_ID] },
+  });
+  assert.equal(await handlePrefixMessage(main.message, config.store), true);
+
+  assert.equal(main.sent.length, 1);
+  const embed = main.sent[0].embeds?.[0]?.toJSON() as {
+    title?: string;
+    description?: string;
+  };
+  assert.equal(embed.title, "Switch main FG role");
+  assert.match(embed.description ?? "", /Make Second Crew your main FG role/);
+  assert.match(embed.description ?? "", /First Crew's points stay with First Crew/);
+  assert.equal(main.collectors.length, 1);
+
+  const yes = makeButton("fg-main:yes", USER_ID);
+  await main.collectors[0].fireCollect(yes);
+  assert.match(buttonTextOf(yes), /Your main FG role is now Second Crew/i);
+  assert.equal(config.getSettings().fgMains[USER_ID], SECOND_FG_ROLE_ID);
+});
+
+test(",fg auth add move confirm works on prefix: Yes moves the authorisation", async () => {
+  const SECOND_FG_ROLE_ID = "777777777777777777";
+  const TARGET_ID = "121212121212121212";
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: USER_ID, [SECOND_FG_ROLE_ID]: OTHER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+        [SECOND_FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+      fgRoleSharers: { [SECOND_FG_ROLE_ID]: [TARGET_ID] },
+    }),
+  );
+  const auth = createMessage({
+    content: `,fg auth add <@${TARGET_ID}>`,
+    roles: [
+      { id: FG_ROLE_ID, name: "First Crew" },
+      { id: SECOND_FG_ROLE_ID, name: "Second Crew" },
+    ],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID] },
+  });
+  assert.equal(await handlePrefixMessage(auth.message, config.store), true);
+
+  assert.equal(auth.sent.length, 1);
+  const embed = auth.sent[0].embeds?.[0]?.toJSON() as {
+    title?: string;
+    description?: string;
+  };
+  assert.equal(embed.title, "Move authorisation?");
+  assert.match(embed.description ?? "", /already authorised to share Second Crew/i);
+  assert.match(embed.description ?? "", /authorise them for First Crew instead/i);
+  assert.equal(auth.collectors.length, 1);
+
+  const yes = makeButton("fg-auth-move:yes", USER_ID);
+  await auth.collectors[0].fireCollect(yes);
+  assert.match(buttonTextOf(yes), /can now share First Crew/i);
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [FG_ROLE_ID]: [TARGET_ID],
+  });
+});
+
+test(",fg auth add refuses a full role on prefix", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: USER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+      fgRoleSharers: {
+        [FG_ROLE_ID]: [
+          "100000000000000001",
+          "100000000000000002",
+          "100000000000000003",
+          "100000000000000004",
+          "100000000000000005",
+        ],
+      },
+    }),
+  );
+  const auth = createMessage({
+    content: ",fg auth add <@333333333333333333>",
+    roles: [{ id: FG_ROLE_ID, name: "First Crew" }],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID] },
+  });
+  assert.equal(await handlePrefixMessage(auth.message, config.store), true);
+
+  assert.equal(auth.sent.length, 1);
+  assert.match(sentTextOf(auth.sent[0]), /already has 5 authorised sharers/i);
+  // A plain error: no buttons, no confirm to click.
+  assert.equal(auth.sent[0].components, undefined);
+});
+
 test(",fg members lists the members of the caller's FG role", async () => {
   const config = createStore(
     makeSettings({
@@ -1100,9 +1255,9 @@ test(",fg create by a non-whitelisted member is silently ignored", async () => {
 test(",help for a Manage Server member shows what everyone sees, with prefix syntax", async () => {
   // Manage Server alone grants nothing in help: a member with it (but
   // no staff admin role and not whitelisted) sees exactly what a plain
-  // member sees — the FG category with the no-FG-role note, no Guard,
-  // no Blacklist, and no fg base / fg cleanup / fg list. (The mock
-  // member has Manage Server by default.)
+  // member sees — the FG category with the activity commands (top, me),
+  // no Guard, no Blacklist, and no fg base / fg cleanup / fg list.
+  // (The mock member has Manage Server by default.)
   const config = createStore();
 
   const main = createMessage({ content: ",help" });
@@ -1121,8 +1276,7 @@ test(",help for a Manage Server member shows what everyone sees, with prefix syn
   const mainText = mainFields
     .map((field) => `${field.name}\n${field.value}`)
     .join("\n");
-  assert.match(mainText, /don't have an FG role yet/i);
-  assert.doesNotMatch(mainText, /commands/);
+  assert.match(mainText, /2 commands/);
   assert.doesNotMatch(mainText, /\|/);
   assert.doesNotMatch(mainText, /Guard|Blacklist/);
   assert.doesNotMatch(mainText, /fg base|fg cleanup|fg list/i);
@@ -1131,15 +1285,17 @@ test(",help for a Manage Server member shows what everyone sees, with prefix syn
   await handlePrefixMessage(fg.message, config.store);
   const fgEmbed = fg.sent[0].embeds?.[0].toJSON();
   assert.equal(fgEmbed?.title, "Help - FG");
-  assert.match(
+  assert.equal(
     (fgEmbed?.description as string | undefined) ?? "",
-    /don't have an FG role yet/i,
+    "Personal FG roles",
   );
   const fgFields = (fgEmbed?.fields ?? []) as {
     name: string;
     value: string;
   }[];
-  assert.equal(fgFields.length, 0);
+  assert.equal(fgFields.length, 2);
+  assert.equal(fgFields[0].name, "`,fg top`");
+  assert.equal(fgFields[1].name, "`,fg me [@user]`");
   const fgText = fgFields
     .map((field) => `${field.name}\n${field.value}`)
     .join("\n");
@@ -1303,4 +1459,223 @@ test("a help pager does not auto-delete", async (t) => {
   } finally {
     t.mock.timers.reset();
   }
+});
+
+test(",fg top shows the ranked crews from the prefix form", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+      fgRoleOwners: { [FG_ROLE_ID]: USER_ID },
+    }),
+  );
+  const activity = new ActivityStore(null);
+  const now = Date.now();
+  for (let i = 0; i < 5; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, USER_ID, now, `prefix-top-${i}`);
+  }
+  const { message, sent } = createMessage({
+    content: ",fg top",
+    roles: [{ id: FG_ROLE_ID }],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID] },
+  });
+  assert.equal(await handlePrefixMessage(message, config.store, activity), true);
+  const embed = sent[0].embeds?.[0]?.toJSON() as {
+    title?: string;
+    description?: string;
+  };
+  assert.equal(embed.title, "Top FG roles");
+  assert.match(embed.description ?? "", /^1\. Role — 5 pts \(5 messages, 0 min in VC\)$/);
+});
+
+test(",fg me shows your own card from the prefix form", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+      fgRoleOwners: { [FG_ROLE_ID]: USER_ID },
+    }),
+  );
+  const activity = new ActivityStore(null);
+  const now = Date.now();
+  for (let i = 0; i < 3; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, USER_ID, now, `prefix-me-${i}`);
+  }
+  const { message, sent } = createMessage({
+    content: ",fg me",
+    roles: [{ id: FG_ROLE_ID }],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID] },
+  });
+  assert.equal(await handlePrefixMessage(message, config.store, activity), true);
+  const embed = sent[0].embeds?.[0]?.toJSON() as {
+    title?: string;
+    fields?: Array<{ name: string; value: string }>;
+  };
+  assert.equal(embed.title, "Stats for Alex");
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Today")?.value,
+    "3 messages, 0 min in VC",
+  );
+});
+
+test(",fg me @user shows that person's card from the prefix form", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+      fgRoleOwners: { [FG_ROLE_ID]: USER_ID },
+    }),
+  );
+  const activity = new ActivityStore(null);
+  const now = Date.now();
+  for (let i = 0; i < 4; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, now, `prefix-me-other-${i}`);
+  }
+  const { message, sent } = createMessage({
+    content: ",fg me <@333333333333333333>",
+    roles: [{ id: FG_ROLE_ID }],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  assert.equal(await handlePrefixMessage(message, config.store, activity), true);
+  const embed = sent[0].embeds?.[0]?.toJSON() as {
+    title?: string;
+    fields?: Array<{ name: string; value: string }>;
+  };
+  assert.equal(embed.title, "Stats for Sam");
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Today")?.value,
+    "4 messages, 0 min in VC",
+  );
+});
+
+test("parsePrefixMessage accepts ,fg top and ,fg me with an optional user", () => {
+  const top = parsePrefixMessage(",fg top");
+  assert.ok(top && !("error" in top));
+  if (top && !("error" in top)) {
+    assert.equal(top.command, "fg");
+    assert.equal(top.args.subcommand, "top");
+  }
+  const me = parsePrefixMessage(",fg me");
+  assert.ok(me && !("error" in me));
+  if (me && !("error" in me)) {
+    assert.equal(me.args.subcommand, "me");
+    assert.equal(me.args.users.member, undefined);
+  }
+  const meUser = parsePrefixMessage(",fg me <@333333333333333333>");
+  assert.ok(meUser && !("error" in meUser));
+  if (meUser && !("error" in meUser)) {
+    assert.equal(meUser.args.subcommand, "me");
+    assert.equal(meUser.args.users.member, "333333333333333333");
+  }
+  const bad = parsePrefixMessage(",fg me not-a-user extra");
+  assert.ok(bad && "error" in bad);
+});
+
+test("parsePrefixMessage accepts ,fg vc setup/rotate/off, with an optional category", () => {
+  const setup = parsePrefixMessage(",fg vc setup");
+  assert.ok(setup && !("error" in setup));
+  if (setup && !("error" in setup)) {
+    assert.equal(setup.args.subcommandGroup, "vc");
+    assert.equal(setup.args.subcommand, "setup");
+    assert.equal(setup.args.channels.category, undefined);
+  }
+  const setupCat = parsePrefixMessage(",fg vc setup <#555555555555555555>");
+  assert.ok(setupCat && !("error" in setupCat));
+  if (setupCat && !("error" in setupCat)) {
+    assert.equal(setupCat.args.subcommand, "setup");
+    assert.equal(setupCat.args.channels.category, "555555555555555555");
+  }
+  for (const text of [",fg vc rotate", ",fg vc off"]) {
+    const parsed = parsePrefixMessage(text);
+    assert.ok(parsed && !("error" in parsed), text);
+    if (parsed && !("error" in parsed)) {
+      assert.equal(parsed.args.subcommandGroup, "vc");
+      assert.equal(parsed.args.subcommand, text.slice(7));
+    }
+  }
+  assert.ok(parsePrefixMessage(",fg vc") && "error" in parsePrefixMessage(",fg vc")!);
+  assert.ok(
+    parsePrefixMessage(",fg vc setup not-a-channel") &&
+      "error" in parsePrefixMessage(",fg vc setup not-a-channel")!,
+  );
+  assert.ok(
+    parsePrefixMessage(",fg vc rotate extra") &&
+      "error" in parsePrefixMessage(",fg vc rotate extra")!,
+  );
+});
+
+test(",fg vc off disables the rotation from the prefix form", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+      fgRoleOwners: { [FG_ROLE_ID]: "222222222222222222" },
+      fgVcEnabled: true,
+    }),
+  );
+  const { message, sent } = createMessage({
+    content: ",fg vc off",
+    roles: [{ id: FG_ROLE_ID }],
+  });
+  assert.equal(await handlePrefixMessage(message, config.store), true);
+  assert.equal(config.getSettings().fgVcEnabled, false);
+  assert.match(sentTextOf(sent[0]), /rotation is off/i);
+});
+
+test(",fg auth add refuses to authorise an FG owner for someone else's role", async () => {
+  const SECOND_ROLE_ID = "777777777777777777";
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: USER_ID, [SECOND_ROLE_ID]: OTHER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+        [SECOND_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { message, sent } = createMessage({
+    content: ",fg auth add <@333333333333333333>",
+    roles: [{ id: FG_ROLE_ID }, { id: SECOND_ROLE_ID }],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID], [OTHER_ID]: [SECOND_ROLE_ID] },
+  });
+  assert.equal(await handlePrefixMessage(message, config.store), true);
+  assert.match(
+    sentTextOf(sent[0]),
+    /already owns their own FG role, so they can't be authorised to share someone else's/i,
+  );
+  assert.deepEqual(config.getSettings().fgRoleSharers, {});
 });

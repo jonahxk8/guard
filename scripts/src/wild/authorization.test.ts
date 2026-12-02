@@ -45,6 +45,11 @@ function makeSettings(access: FgRoleAccess): GuildSettings {
     blacklist: {},
     logChannelId: null,
     enforcementEnabled: true,
+    fgVcChannels: {},
+    fgVcCategoryId: null,
+    fgVcEnabled: false,
+    fgVcLastRotationMs: null,
+    fgMains: {},
   };
 }
 
@@ -107,6 +112,31 @@ test("isFgSharer: FG owner, whitelisted, and listed sharers pass; holding alone 
   assert.equal(isFgSharer(makeMember("999999999999999999"), FG_ROLE_ID, settings), false);
 });
 
+test("isFgSharer: an FG owner can only share their own role", () => {
+  const ownerA = "777777777777777777";
+  const ownerB = "888888888888888888";
+  const otherRoleId = "999999999999999999";
+  const settings = makeSettings({
+    assignUserIds: [],
+    assignRoleIds: [],
+    shareUserIds: [],
+    shareRoleIds: [],
+  });
+  settings.fgRoleOwners = { [FG_ROLE_ID]: ownerA, [otherRoleId]: ownerB };
+  // Owner B is listed for role A AND whitelisted — still not a sharer
+  // for A, because they own a different FG role.
+  settings.fgRoleSharers = { [FG_ROLE_ID]: [ownerB] };
+  settings.allowedUserIds = [ownerB, MEMBER_ID];
+
+  assert.equal(isFgSharer(makeMember(ownerB), FG_ROLE_ID, settings), false);
+  // The owner of the role itself still passes.
+  assert.equal(isFgSharer(makeMember(ownerA), FG_ROLE_ID, settings), true);
+  // And owner B can still share their own role.
+  assert.equal(isFgSharer(makeMember(ownerB), otherRoleId, settings), true);
+  // A whitelisted non-owner still passes.
+  assert.equal(isFgSharer(makeMember(MEMBER_ID), FG_ROLE_ID, settings), true);
+});
+
 test("canAuthFgRole: FG owner and whitelisted pass; holder and random member fail", () => {
   const ownerId = "777777777777777777";
   const holderId = "888888888888888888";
@@ -126,14 +156,14 @@ test("canAuthFgRole: FG owner and whitelisted pass; holder and random member fai
   assert.equal(canAuthFgRole(makeMember("999999999999999999"), FG_ROLE_ID, settings), false);
 });
 
-/** Bot admin is the server owner, or a holder of one of the six staff
- * admin roles. The Discord Administrator permission alone grants
+/** Bot admin is the server owner, or a holder of the staff admin
+ * role. The Discord Administrator permission alone grants
  * nothing. */
 
-test("isBotAdmin: owner, each of the six staff admin roles, and neither", () => {
+test("isBotAdmin: owner, the staff admin role, and neither", () => {
   const ownerId = "999999999999999999";
   const ownerMember = makeMember(ownerId);
-  // Every one of the six staff admin roles grants admin on its own.
+  // The staff admin role grants admin on its own.
   for (const roleId of ADMIN_ROLE_IDS) {
     assert.equal(
       isBotAdmin(makeMember("222222222222222222", [roleId]), ownerId),
@@ -141,14 +171,8 @@ test("isBotAdmin: owner, each of the six staff admin roles, and neither", () => 
       `expected admin role ${roleId} to grant admin`,
     );
   }
-  // A member holding two admin roles is still an admin.
-  assert.equal(
-    isBotAdmin(
-      makeMember("222222222222222222", [ADMIN_ROLE_IDS[0], ADMIN_ROLE_IDS[1]]),
-      ownerId,
-    ),
-    true,
-  );
+  // With a single admin role, holding two of them is not a case
+  // that can happen — one role, one grant.
   assert.equal(isBotAdmin(ownerMember, ownerId), true);
   assert.equal(isBotAdmin(makeMember("222222222222222222"), ownerId), false);
   assert.equal(isBotAdmin(null, ownerId), false);

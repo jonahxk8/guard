@@ -7,6 +7,7 @@ import { ConfigStore } from "./config-store.js";
 import { fetchMemberFresh } from "./authorization.js";
 import { handleGuardCommand } from "./commands.js";
 import { handleFgCommand, parseFgColorTokens, splitColorTokens } from "./fg-booster.js";
+import { ActivityStore } from "./activity.js";
 import { handleHelpCommand } from "./help.js";
 import { wildMessageEmbed } from "./embeds.js";
 import {
@@ -25,6 +26,7 @@ import {
  *   ,status
  *   ,logchannel #channel (or "off")
  *   ,fg ...
+ *   ,main <FG role name>
  *   ,blacklist ...
  *   ,help
  *
@@ -66,6 +68,7 @@ export const PREFIX_COMMANDS = [
   "status",
   "logchannel",
   "fg",
+  "main",
   "blacklist",
   "help",
 ] as const;
@@ -74,6 +77,7 @@ export const PREFIX_COMMANDS = [
 const SLASH_COMMAND_NAME: Record<string, string> = {
   guard: "protect",
   logchannel: "setup",
+  main: "fg",
 };
 
 /** Error replies auto-delete after this long (best-effort). */
@@ -193,6 +197,15 @@ export function parsePrefixMessage(
     }
     case "fg":
       return parseFgPrefix(rest, args, usage);
+    case "main": {
+      // ,main <FG role name> — the name may contain spaces, so the
+      // whole tail is the name. The slash form is /fg main <name>.
+      const name = rest.join(" ").trim();
+      if (!name) return usage("Usage: ,main <FG role name>");
+      args.subcommand = "main";
+      args.strings.name = name;
+      return { command, args };
+    }
     case "help": {
       // ,help, ,help fg, ,help fg create — the topic is everything after.
       args.strings.topic = rest.join(" ").trim();
@@ -313,8 +326,22 @@ function parseFgPrefix(
     case "members":
     case "list":
     case "cleanup":
+    case "top":
       args.subcommand = action;
       return { command: "fg", args };
+    case "me": {
+      // ,fg me [@user] — no argument means your own card.
+      const memberId = parseUserToken(tail[0]);
+      if (tail[0] !== undefined && !memberId) {
+        return usage("Usage: ,fg me [@user]");
+      }
+      if (tail[1] !== undefined) {
+        return usage("Use ,help fg to see FG commands.");
+      }
+      args.subcommand = "me";
+      if (memberId) args.users.member = memberId;
+      return { command: "fg", args };
+    }
     case "share": {
       // ,fg share @member — the bot works out which FG role from the
       // caller (their own role, or the one role they can share).
@@ -328,6 +355,32 @@ function parseFgPrefix(
       args.subcommand = "share";
       args.users.member = memberId;
       return { command: "fg", args };
+    }
+    case "vc": {
+      const vcAction = tail[0];
+      if (vcAction === "rotate" || vcAction === "off") {
+        if (tail[1] !== undefined) {
+          return usage("Use ,help fg to see FG commands.");
+        }
+        args.subcommandGroup = "vc";
+        args.subcommand = vcAction;
+        return { command: "fg", args };
+      }
+      if (vcAction === "setup") {
+        // ,fg vc setup [#category] — the category is optional.
+        if (tail[2] !== undefined) {
+          return usage("Use ,help fg to see FG commands.");
+        }
+        const channelId = parseChannelToken(tail[1]);
+        if (tail[1] !== undefined && !channelId) {
+          return usage("Usage: ,fg vc setup [#category]");
+        }
+        args.subcommandGroup = "vc";
+        args.subcommand = "setup";
+        if (channelId) args.channels.category = channelId;
+        return { command: "fg", args };
+      }
+      return usage("Use ,help fg to see FG commands.");
     }
     case "auth": {
       const authAction = tail[0];
@@ -502,6 +555,7 @@ async function replyPrefixError(message: Message, content: string): Promise<void
 export async function handlePrefixMessage(
   message: Message,
   store: ConfigStore,
+  activity: ActivityStore = new ActivityStore(),
 ): Promise<boolean> {
   if (message.author.bot || !message.guild) return false;
   const parsed = parsePrefixMessage(message.content);
@@ -532,7 +586,7 @@ export async function handlePrefixMessage(
   );
   try {
     if (slashCommand === "fg") {
-      await handleFgCommand(interaction, store);
+      await handleFgCommand(interaction, store, activity);
     } else if (slashCommand === "help") {
       await handleHelpCommand(interaction, store, "prefix");
     } else {

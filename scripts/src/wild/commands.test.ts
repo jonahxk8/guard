@@ -40,6 +40,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     blacklist: {},
     logChannelId: null,
     enforcementEnabled: true,
+    fgVcChannels: {},
+    fgVcCategoryId: null,
+    fgVcEnabled: false,
+    fgVcLastRotationMs: null,
+    fgMains: {},
     ...partial,
   };
 }

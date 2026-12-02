@@ -17,23 +17,18 @@ The bot protects selected server roles. It checks Discord's audit log when a pro
    It also needs **View Channel**, **Send Messages**, and **Embed Links**
    in the alert channel. Manage Messages lets it delete your ","
    command message after handling it.
-8. Run `/whitelist @member` or `/whitelist @role` to authorize assigners. The server owner and holders of the six staff admin roles (see "Who is an admin" below) bypass the guard: their grants are never reverted. Staff admins can use the bot fully, exactly like the server owner. The Discord Administrator permission alone grants nothing.
+8. Run `/whitelist @member` or `/whitelist @role` to authorize assigners. The server owner and holders of the staff admin role (see "Who is an admin" below) bypass the guard: their grants are never reverted. Staff admins can use the bot fully, exactly like the server owner. The Discord Administrator permission alone grants nothing.
 9. Run `/protect @role` for each role to protect. Roles with the Administrator permission can't be protected or assigned through the bot.
 10. Optionally set alerts with `/setup #mod-logs`. Run `/setup` with no channel to turn alerts off.
 
 ## Who is an admin
 
-Bot admin access is the server owner, or a member holding one of these
-six staff roles (baked into the bot, by role ID):
+Bot admin access is the server owner, or a member holding this
+staff role (baked into the bot, by role ID):
 
-- 1569765098883391510
 - 1572935769931255808
-- 1528406720588546128
-- 1528406720588546125
-- 1528406720588546124
-- 1572646478944407603
 
-Those roles grant admin access wherever they exist. A server without
+That role grants admin access wherever it exists. A server without
 them has owner-only admin access. The Discord Administrator permission
 alone grants nothing — a member with Administrator but no staff admin
 role (and not the owner) is an ordinary member: their unauthorized
@@ -52,7 +47,7 @@ failures on admin commands (`/protect`, `/whitelist`, `/status`,
 `/setup`, `/blacklist`, `/fg base`, `/fg create`, `/fg add`,
 `/fg cleanup`, `/fg auth`). Functional errors still reply as before
 (wrong usage, "you don't have an FG role", "that role isn't an FG
-role", "that member already has an FG role", ...), and FG-owner
+role", "that member already owns an FG role", ...), and FG-owner
 commands used by someone who qualifies for them still work — a
 non-whitelisted admin who owns an FG role can still `/fg share` /
 `/fg color` / `/fg auth` for their own role. Ignoring is reply-only:
@@ -63,8 +58,9 @@ Manage Server / whitelisted — it is not open to everyone.
 
 Prefix replies are public (Discord has no invisible prefix replies):
 error replies auto-delete after 10 seconds, other public replies after
-1 minute 30 seconds. Interactive messages — share offers, the /fg
-remove confirmation, paged help and blacklist lists — stay until
+1 minute 30 seconds. Interactive messages — share offers, the main
+chooser, the /fg remove, auth-move, and main-switch confirmations,
+paged help and blacklist lists — stay until
 their buttons expire (5 minutes).
 
 The bot listens for Discord audit-log events. If the actor is not whitelisted, it removes the protected role. Discord's role hierarchy must let the bot manage that role.
@@ -77,7 +73,7 @@ Grants by whitelisted users are logged too: an "Authorized role assignment" entr
 
 The bot also corroborates each audit-log event against the guild's recent audit log (up to 10 entries, matched by target, role, and time). When it can't verify who assigned a role, it removes the role by default.
 
-Bleed and Greed interop: Wild guards roles granted through Bleed and Greed the same way. When either bot adds a role, the audit log shows that bot as the executor — but the bot passes a reason naming the human who asked for it. Wild reads that reason, checks that person against the whitelist, and if they aren't authorized the role is removed, they are DM'd, and it is logged — for FG and protected roles alike. Bleed writes "added role by <user>"; Greed writes "Role update by <name> (<user id>)", and Wild uses the ID when one is present — it is authoritative, since usernames can change or be reused — falling back to the name. If the reason is missing, Wild falls back to attributing the grant to the FG role's owner; if there is no one to attribute it to, the role is still removed and logged, with no DM.
+Bleed and Greed interop: Wild guards roles granted through Bleed and Greed the same way. When either bot adds a role, the audit log shows that bot as the executor — but the bot passes a reason naming the human who asked for it. Wild reads that reason, checks that person against the whitelist, and if they aren't authorized the role is removed, they are DM'd, and it is logged — for FG and protected roles alike. Bleed writes "added role by <user>" for one role, "added role(s) by <user>" when several are added at once; Greed writes "Role update by <name> (<user id>)", and Wild uses the ID when one is present — it is authoritative, since usernames can change or be reused — falling back to the name. If the reason is missing, Wild falls back to attributing the grant to the FG role's owner; if there is no one to attribute it to, the role is still removed and logged, with no DM.
 
 Every reply is a colorless embed (no color set, so it blends in with no accent bar; plain title and description, no footer, no timestamp) — confirmations, errors, `/status`, `/fg list`, the log embed, and the share offer (its message content pings the friend it is for; the embed holds the role and the question). Slash replies are invisible (ephemeral). `/status` lists any protected or FG roles the bot can't manage and shows "Needs setup" until the bot's role is moved above them; the same check runs at startup and logs a warning per server.
 
@@ -96,7 +92,7 @@ member, or literal Manage Server, except `/blacklist list` (same set):
 - `/protect @role` / `,guard @role` — protect a role, or stop protecting it (tap again). Prefix is `,guard` because Greed owns `,protect`.
 - `/whitelist @user` or `@role` / `,whitelist @user` or `@role` — whitelist someone, or remove them (tap again).
 - `/status` / `,status` — view protection status, FG roles, and blacklist count.
-- `/setup #channel` / `,logchannel #channel` or `,logchannel off` — set the alert channel, or turn alerts off. Prefix is `,logchannel` because Greed owns `,setup`.
+- `/setup #channel` / `,logchannel #channel` or `,logchannel off` — set the alert channel, or turn alerts off. Prefix is `,logchannel` because Greed owns `,setup`. Logs go out through a "Wild Logs" webhook in that channel, like Bleed's logs — not as the bot itself. The bot creates the webhook itself, so it needs Manage Webhooks in the channel; without it, logs fall back to sending as the bot.
 
 Blacklist — blocks a member from a protected role. If that role is ever given to them, Wild removes it instantly, whoever gave it — even a whitelisted giver or FG staff. It works for any protected role, not just one ("pic" was only an example). The exceptions are the server owner and staff admins: their grants are never reverted. If the audit log cannot say who gave the role, the grant is still removed (fail closed).
 
@@ -107,22 +103,58 @@ Blacklist — blocks a member from a protected role. If that role is ever given 
 FG roles — Bleed booster-role style. Each member makes their own unique, personal, cosmetic role under one base role and customizes it (name, color, icon). FG roles are created with no permissions, are automatically protected, and the guard applies to them like any other protected role — even when an FG role is not listed under `/protect` (for example it was made before auto-protect existed): any grant by someone who is not the server owner, a staff admin, whitelisted, the FG role's owner, or an authorized sharer is removed instantly, including self-grants. Having Manage Roles alone never authorizes a grant. `/protect` cannot unprotect an FG role — FG roles are always protected. If the bot cannot remove a role (its own role sits below it, or it lost Manage Roles), the giver is DM'd that the removal failed instead of being told the role was removed.
 
 - `/fg base @role` / `,fg base @role` — set the base role FG roles sit under (owner, staff admin, or Manage Server).
-- `/fg color <color> [second_color]` / `,fg color <color> [second_color]` — recolor your own FG role. One hex = solid, two = gradient, separated by a space or a comma. Colors are hex codes only: `#rrggbb`, `rrggbb`, `#rgb`, `rgb`, or `0xrrggbb` — any hex code works, so 16,777,216 colors are possible, no names. `random` picks a random color, `holographic` (alias `holo`) gives the role Discord's holographic style, and `dominant` uses the color of your profile picture. More than two colors is rejected. Gradients and holographic need the Enhanced Role Styles perk (3 server boosts on it); without it the role is made solid in the first color instead, and the bot says so. Anyone who owns an FG role can use it, and only one FG role per member (Wild rule — Bleed gates this on boosting instead).
+- `/fg color <color> [second_color]` / `,fg color <color> [second_color]` — recolor your own FG role. One hex = solid, two = gradient, separated by a space or a comma. Colors are hex codes only: `#rrggbb`, `rrggbb`, `#rgb`, `rgb`, or `0xrrggbb` — any hex code works, so 16,777,216 colors are possible, no names. `random` picks a random color, `holographic` (alias `holo`) gives the role Discord's holographic style, and `dominant` uses the color of your profile picture. More than two colors is rejected. Gradients and holographic need the Enhanced Role Styles perk (3 server boosts on it); without it the role is made solid in the first color instead, and the bot says so. Anyone who owns an FG role can use it. A member can own only one FG role (Wild rule — Bleed gates this on boosting instead), but may hold several shared ones.
 - `/fg create <name> [@member]` / `,fg create <name> [@member]` — create an FG role for yourself, or for a named member, and give it to them right away. The role takes the color of that member's profile picture; if the picture can't be read, it uses a default color instead. Needs an FG base role set first (`/fg base`). Only the server owner, staff admins, or whitelisted members can use it.
 - `/fg add @role @member` / `,fg add @role @member` — add an existing role as an FG role for a named member, and give it to them right away. The member is required: the role belongs to whoever is named, never to the caller by default. No base role is needed — the role keeps its position. Same gates as `/fg create`.
 - `/fg rename <name>` / `,fg rename <name>` — rename your own FG role.
 - `/fg icon <url>` / `,fg icon <url>` — set your own FG role's icon: image link, emoji, or custom emoji. Role icons only show on Boost Level 2+ servers.
 - `/fg remove` / `,fg remove` — delete your own FG role. Asks for confirmation first (Yes/No buttons); nothing is deleted until you tap Yes.
-- `/fg drop` / `,fg drop` — give back an FG role someone shared with you. No arguments; owners can't drop their own role (use `/fg remove` to delete it). Dropping frees your one-FG-role slot, so you can make your own afterwards.
+- `/fg drop` / `,fg drop` — give back an FG role someone shared with you. No arguments; owners can't drop their own role (use `/fg remove` to delete it). Dropping a role that was your main FG role repairs your main to the next role in line (see "FG activity tracking").
 - `/fg members` / `,fg members` — list the members of your FG role, owner first, plain names, one per line (25 max with a "+N more" line). The role is worked out from you, like `/fg share`.
 - `/fg list` / `,fg list` — list all FG roles and their owners, one line per role: the role itself, then the owner's name (owner, staff admin, whitelisted, or Manage Server).
 - `/fg cleanup` / `,fg cleanup` — remove FG roles whose owners left the server (owner, staff admin, or Manage Server).
-- `/fg share @member` / `,fg share @member` — offer an FG role to a member. Wild-only extra — Bleed documents no share command. You may share only if you are the server owner, a staff admin, whitelisted, the FG role's owner, or authorized to share that role (see below). The role is picked for you: your own FG role first, otherwise the one FG role you can share. The offer is Bleed-style: the message content pings the member ("@member"), and an embed in the invisible style follows in the same message — its description is the role ("@role") then "Would you like to accept @owner's FG role?" (the owner's server display name — their nickname if they have one), with green Approve and red Decline buttons below. Approve adds the role; Decline adds nothing. The offer lasts 5 minutes, then it expires. On slash the bot defers first, so the offer can never be cut off by the 3-second interaction window. The offer pings the member it is for, and so does the accepted/declined/expired message. When someone other than the owner shares the role and the member accepts, the owner gets a one-line DM about it. All errors are invisible (ephemeral) on slash, or auto-deleting on prefix; only the offer itself is public.
-- `/fg auth add @member` / `,fg auth add @member` — let someone share one of your FG roles, without giving them the role (the FG role's owner, the server owner, staff admins, or whitelisted only). The role is worked out from you: your own FG role, or the one FG role you can share.
+- `/fg share @member` / `,fg share @member` — offer an FG role to a member. Wild-only extra — Bleed documents no share command. You may share only if you are the server owner, a staff admin, whitelisted, the FG role's owner, or authorized to share that role (see below). The role is picked for you: your own FG role first, otherwise the one FG role you can share. The offer is Bleed-style: the message content pings the member ("@member"), and an embed in the invisible style follows in the same message — its description is the role ("@role") then "Would you like to accept @owner's FG role?" (the owner's server display name — their nickname if they have one), with green Approve and red Decline buttons below. Approve adds the role; Decline adds nothing. A member may already hold other FG roles — a share to them still works, and if they already had a main FG role, accepting pops up a private choice: main the new role, or keep maining the current one. The offer lasts 5 minutes, then it expires. On slash the bot defers first, so the offer can never be cut off by the 3-second interaction window. The offer pings the member it is for, and so does the accepted/declined/expired message. When someone other than the owner shares the role and the member accepts, the owner gets a one-line DM about it. All errors are invisible (ephemeral) on slash, or auto-deleting on prefix; only the offer itself is public.
+- `/fg auth add @member` / `,fg auth add @member` — let someone share one of your FG roles, without giving them the role (the FG role's owner, the server owner, staff admins, or whitelisted only). The role is worked out from you: your own FG role, or the one FG role you can share. An FG owner can only ever share their own role, so someone who already owns an FG role can't be authorised to share someone else's. A non-owner can be authorised for only one FG role at a time: if they are already authorised for another role, the bot asks first — Yes moves them to your role, No leaves them where they are. At most 5 authorised sharers per FG role (the owner never counts); a full role refuses new adds until one is removed.
 - `/fg auth remove @member` / `,fg auth remove @member` — take someone's permission to share an FG role away (same gate as auth add; the FG role owner themself can never be removed).
 - `/fg auth list [@role]` / `,fg auth list [@role]` — list who can share an FG role, owner first (same gate as auth add). The role is optional: leave it out and the bot uses your FG role.
+- `/fg top` / `,fg top` — top 10 FG roles by activity, with messages and voice time shown separately per crew plus the total score. Open to everyone.
+- `/fg me [@user]` / `,fg me [@user]` — your activity card, or someone else's: their FG role, their rank inside their crew, and their messages + voice time for today, the last 7 days, and the last 30 days. Open to everyone. Someone with no FG role gets a plain error.
+- `/fg main <name>` / `,main <name>` — switch your main FG role, the crew your stats count toward (anyone holding an FG role). The name must match an FG role exactly. A Yes/No confirmation explains that future messages and voice time count toward the new role, and the old role's points stay with the old role — points never move.
+- `/fg vc setup [#category]` / `,fg vc setup [#category]` — enable weekly FG voice channels (owner, staff admin, or Manage Server). See "FG voice channels" below.
+- `/fg vc rotate` / `,fg vc rotate` — run the FG voice channel rotation now (owner, staff admin, or Manage Server).
+- `/fg vc off` / `,fg vc off` — stop the weekly FG voice channel rotation. Existing voice channels are left in place (owner, staff admin, or Manage Server).
 
-Sharing FG roles, in three lines: staff share FG roles with people, so only those people are authorized to share them; an FG owner can authorize others to share their role; auth is permission to share, not the role itself. The old `/fg assign` command was removed — sharing is the only way to give someone an existing FG role — and the old shared "award" role was removed too, because it was confusing and is gone. A member can hold at most one FG role, owned or shared; a share or create for someone who already holds one is refused. Nobody who already holds more than one has any taken away.
+Sharing FG roles, in three lines: staff share FG roles with people, so only those people are authorized to share them; an FG owner can authorize others to share their role; auth is permission to share, not the role itself. The old `/fg assign` command was removed — sharing is the only way to give someone an existing FG role — and the old shared "award" role was removed too, because it was confusing and is gone. A member can own at most one FG role, but may hold several, owned or shared; only ownership is singular. Each member has one main FG role — the crew their stats count toward. A first FG role becomes the main automatically; accepting another shared role offers a private choice between maining the new role or keeping the current main, and `/fg main <name>` (`,main <name>`) switches it later. Points never move between crews.
+
+## FG activity tracking
+
+The bot tracks chat and voice activity for FG-role holders, automatically — no setup. Scoring: 1 counted message = 1 point, 1 minute in voice = 2 points. A crew's score is the sum of its members' points.
+
+What counts as a message: the author is human, holds an FG role at that moment, the message is in a guild text channel (never DMs), it is at least 4 characters after trimming, at most one counted message per user per 10 seconds, and it is not a bot command (does not start with `,` or `/`). Messages sent while holding no FG role count for nothing. A message is never counted twice, even if the handler runs twice.
+
+One member's activity counts toward exactly one crew, even if they hold several FG roles: their main FG role when they hold it, else the FG role they own if they hold it, otherwise the held FG role with the lowest role ID. Holding no FG role credits nothing, even if they are authorised to share roles (authorisation is sharing power, not membership). When a main role is dropped, deleted, or cleaned up, the main repairs itself to the next role in that order (or clears when there is none).
+
+What counts as voice time: the member is human, holds an FG role, is unmuted and undeafened, is not in the AFK channel, and at least one other human is in the same voice channel. Moving channels closes the old session and opens a new one (never double-counted); disconnecting closes the session.
+
+Accuracy: open voice sessions are saved to disk (start time + a heartbeat every 60 seconds), so a restart mid-call neither loses the session nor double-counts it. On startup the bot credits each open session only up to its last saved heartbeat, then starts a fresh session if the member is still in voice.
+
+Points stay with the crew: when a holder drops or loses an FG role, their points stay with that crew; they stop accruing for it from that moment. A member who joins a crew starts at 0 for that crew.
+
+Data lives in `data/fg-activity.json` by default, or wherever `WILD_ACTIVITY_PATH` points — a separate file from the settings, never inside it. Daily buckets per user per role (date → messages, voice seconds), so any time window can be computed later. No season is baked in. Tracking starts automatically with no setup, and data counts only from when tracking starts.
+
+Chat tracking needs the Message Content intent (declared in the bot and enabled in the Developer Portal, Bot > Privileged Gateway Intents — the same intent the `,` prefix commands need). If it is off, chat counts nothing and the bot logs one clear `[wild]` warning on startup. Voice tracking needs the Guild Voice States intent (not privileged).
+
+## FG voice channels
+
+Only the most active FG crews get a custom voice channel, re-decided weekly from the activity tracking above. Purely rank-based — occupancy plays no role anywhere.
+
+- `/fg vc setup [#category]` enables the weekly rotation. With no category, the bot creates one named "FG VCs" (or reuses the stored one when it still exists). Before enabling, setup deletes every voice channel named after an FG role (case-insensitive), occupied or not — anyone sitting in a deleted channel gets disconnected — and lists what was deleted in the reply. Channels the rotation itself manages are left alone. The first rotation runs immediately.
+- Each week (or `/fg vc rotate`), the top 7 FG roles by last-7-days score get a voice channel named exactly after the role, under the stored category. @everyone is denied View Channel; the FG role is allowed View Channel + Connect + Speak; each staff admin role is allowed View Channel + Connect. No user limit, default bitrate.
+- A role outside the top 7 loses its voice channel on rotation, occupied or not. A top-7 voice channel is never deleted for being empty — it stays until the role drops out of the top 7.
+- A renamed role gets its voice channel renamed on the next rotation (channels are matched by stored channel id, not by name). A voice channel deleted by hand is treated as missing and recreated if the role is still top 7.
+- `/fg vc off` stops the weekly rotation and leaves existing voice channels in place.
+- The rotation runs on an hourly check: a guild rotates when 7 days have passed since its last rotation (or it never ran — setup rotates immediately). The timestamp is persisted, so a restart never resets the schedule. Creates, deletes, and renames are logged to the alert channel.
+- The bot never deletes a channel it did not create for this feature — only ids in `fgVcChannels`, plus the setup cleanup above. If the bot lacks Manage Channels, the rotation logs a `[wild]` warning and replies with a clear error instead of crashing.
 
 ## Help
 

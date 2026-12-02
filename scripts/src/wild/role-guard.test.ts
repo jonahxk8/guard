@@ -53,6 +53,10 @@ interface GuardSetup {
   settings: GuildSettings;
   removedRoleIds: string[][];
   sentMessages: SentMessage[];
+  /** Log embeds delivered through the "Wild Logs" webhook. */
+  webhookSends: SentMessage[];
+  /** Webhooks created in the log channel, in order. */
+  createdWebhooks: Array<{ name: string; avatar?: string }>;
   dms: DmMessage[];
   memberFetchCount: number;
   memberFetchCalls: Array<{ user: string; force: boolean }>;
@@ -73,6 +77,14 @@ function createSetup(
     logChannelId?: string | null;
     /** Make the alerts-channel send throw, like Discord rejecting it. */
     failLogSend?: boolean;
+    /** Webhooks the log channel already has (by name + owner id). */
+    logWebhooks?: Array<{ id: string; name: string; ownerId?: string }>;
+    /** Make fetching the channel's webhooks throw (no Manage Webhooks). */
+    failFetchWebhooks?: boolean;
+    /** Make the webhook's send throw (deleted webhook). */
+    failWebhookSend?: boolean;
+    /** Make creating the webhook throw (no Manage Webhooks). */
+    failWebhookCreate?: boolean;
     fetchAuditLogs?: (options: unknown) => Promise<unknown>;
     protectedRoleIds?: string[];
     fgRoleId?: string;
@@ -130,9 +142,16 @@ function createSetup(
     blacklist: options.blacklist ?? {},
     logChannelId: options.logChannelId === undefined ? "666666666666666666" : options.logChannelId,
     enforcementEnabled: options.enforcementEnabled ?? true,
+    fgVcChannels: {},
+    fgVcCategoryId: null,
+    fgVcEnabled: false,
+    fgVcLastRotationMs: null,
+    fgMains: {},
   };
   const removedRoleIds: string[][] = [];
   const sentMessages: SentMessage[] = [];
+  const webhookSends: SentMessage[] = [];
+  const createdWebhooks: Array<{ name: string; avatar?: string }> = [];
   const dms: DmMessage[] = [];
   const memberFetchCalls: Array<{ user: string; force: boolean }> = [];
   let memberFetchCount = 0;
@@ -296,6 +315,38 @@ function createSetup(
       if (options.failLogSend) throw new Error("Missing Access");
       sentMessages.push(message);
     },
+    fetchWebhooks: async () => {
+      if (options.failFetchWebhooks) throw new Error("Missing Access");
+      return new Map(
+        (options.logWebhooks ?? []).map((hook) => [
+          hook.id,
+          {
+            id: hook.id,
+            name: hook.name,
+            owner: hook.ownerId ? { id: hook.ownerId } : null,
+            send: async (message: SentMessage) => {
+              if (options.failWebhookSend) throw new Error("Unknown Webhook");
+              webhookSends.push(message);
+              return message;
+            },
+          },
+        ]),
+      );
+    },
+    createWebhook: async (opts: { name: string; avatar?: string }) => {
+      if (options.failWebhookCreate) throw new Error("Missing Access");
+      createdWebhooks.push(opts);
+      return {
+        id: "777777777777777777",
+        name: opts.name,
+        owner: { id: "wild-bot" },
+        send: async (message: SentMessage) => {
+          if (options.failWebhookSend) throw new Error("Unknown Webhook");
+          webhookSends.push(message);
+          return message;
+        },
+      };
+    },
   };
   const guild = {
     id: GUILD_ID,
@@ -359,6 +410,8 @@ function createSetup(
     settings,
     removedRoleIds,
     sentMessages,
+    webhookSends,
+    createdWebhooks,
     dms,
     memberFetchCalls,
     get memberFetchCount() {
@@ -399,9 +452,20 @@ function createEntry(
   } as unknown as GuildAuditLogsEntry;
 }
 
+/** Logs delivered, whether through the webhook or as the bot. */
+function totalLogs(setup: GuardSetup): number {
+  return setup.webhookSends.length + setup.sentMessages.length;
+}
+
+/** All delivered log messages, webhook first, then as the bot. */
+function allLogs(setup: GuardSetup): SentMessage[] {
+  return [...setup.webhookSends, ...setup.sentMessages];
+}
+
 function getLoggedEmbed(setup: GuardSetup): ReturnType<EmbedBuilder["toJSON"]> {
-  assert.equal(setup.sentMessages.length, 1, "expected one moderation log");
-  return setup.sentMessages[0].embeds[0].toJSON();
+  const all = allLogs(setup);
+  assert.equal(all.length, 1, "expected one moderation log");
+  return all[0].embeds[0].toJSON();
 }
 
 /** Assert the single sent log is the authorised-grant entry, with no DM. */
@@ -476,6 +540,7 @@ test("a failed log-channel send is logged instead of swallowed", async () => {
   // visible in the logs, not vanish silently.
   const setup = createSetup({
     allowedUserIds: [ALLOWED_ACTOR_ID],
+    failWebhookCreate: true,
     failLogSend: true,
   });
   const errors: unknown[][] = [];
@@ -495,7 +560,7 @@ test("a failed log-channel send is logged instead of swallowed", async () => {
     console.error = originalError;
   }
 
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.removedRoleIds.length, 0);
   assert.ok(
     errors.some((args) =>
@@ -503,6 +568,117 @@ test("a failed log-channel send is logged instead of swallowed", async () => {
     ),
     `expected a [wild] log-send failure line, got: ${JSON.stringify(errors)}`,
   );
+});
+
+test("sends logs through the Wild Logs webhook when one exists", async () => {
+  // Logs go out through the webhook, not as the bot itself — like
+  // Bleed's logs. The channel already has the webhook, so none is
+  // created and the bot's own send is never used.
+  const setup = createSetup({
+    allowedUserIds: [ALLOWED_ACTOR_ID],
+    logWebhooks: [
+      { id: "666666666666666667", name: "Wild Logs", ownerId: "wild-bot" },
+    ],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-allowed-webhook", ALLOWED_ACTOR_ID),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.equal(setup.createdWebhooks.length, 0);
+  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(setup.webhookSends.length, 1);
+  assert.equal(
+    setup.webhookSends[0].embeds[0].toJSON().title,
+    "Authorized role assignment",
+  );
+});
+
+test("creates the Wild Logs webhook when the channel has none", async () => {
+  const setup = createSetup({ allowedUserIds: [ALLOWED_ACTOR_ID] });
+
+  await guardAuditLogEntry(
+    createEntry("audit-allowed-webhook-create", ALLOWED_ACTOR_ID),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.equal(setup.createdWebhooks.length, 1);
+  assert.equal(setup.createdWebhooks[0].name, "Wild Logs");
+  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(setup.webhookSends.length, 1);
+});
+
+test("does not adopt a webhook with a different name", async () => {
+  const setup = createSetup({
+    allowedUserIds: [ALLOWED_ACTOR_ID],
+    logWebhooks: [
+      { id: "666666666666666667", name: "Other", ownerId: "wild-bot" },
+    ],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-allowed-webhook-other", ALLOWED_ACTOR_ID),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.equal(setup.createdWebhooks.length, 1);
+  assert.equal(setup.createdWebhooks[0].name, "Wild Logs");
+  assert.equal(setup.webhookSends.length, 1);
+});
+
+test("falls back to sending as the bot when the webhook send fails", async () => {
+  const setup = createSetup({
+    allowedUserIds: [ALLOWED_ACTOR_ID],
+    logWebhooks: [
+      { id: "666666666666666667", name: "Wild Logs", ownerId: "wild-bot" },
+    ],
+    failWebhookSend: true,
+  });
+  const errors: unknown[][] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    errors.push(args);
+  };
+  try {
+    await guardAuditLogEntry(
+      createEntry("audit-allowed-webhook-fail", ALLOWED_ACTOR_ID),
+      setup.guild,
+      createStore(setup.settings),
+    );
+  } finally {
+    console.error = originalError;
+  }
+
+  // The log is still delivered — as the bot — never lost.
+  assert.equal(setup.webhookSends.length, 0);
+  assert.equal(setup.sentMessages.length, 1);
+  assert.ok(
+    errors.some((args) =>
+      String(args[0]).includes("[wild] failed to send log via webhook:"),
+    ),
+    `expected a [wild] webhook failure line, got: ${JSON.stringify(errors)}`,
+  );
+});
+
+test("falls back to sending as the bot when webhooks are unavailable", async () => {
+  const setup = createSetup({
+    allowedUserIds: [ALLOWED_ACTOR_ID],
+    failFetchWebhooks: true,
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-allowed-webhook-unavailable", ALLOWED_ACTOR_ID),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.equal(setup.createdWebhooks.length, 0);
+  assert.equal(setup.webhookSends.length, 0);
+  assert.equal(setup.sentMessages.length, 1);
 });
 
 test("logs watched roles assigned by a member of a whitelisted role", async () => {
@@ -560,7 +736,7 @@ test("a legacy paused config does not stop enforcement anymore", async () => {
   );
 
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
 });
 
 test("removes watched roles when the audit log does not verify an actor", async () => {
@@ -628,7 +804,7 @@ test("keeps watched roles assigned by the server owner", async () => {
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -643,7 +819,7 @@ test("DMs the unapproved actor even with no log channel set", async () => {
   );
 
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 1);
   const dm = getDmEmbed(setup);
   assert.equal(dm.title, "Role removed");
@@ -677,12 +853,12 @@ test("flags a repeat offender on the third unauthorised assignment", async () =>
   }
 
   assert.equal(setup.removedRoleIds.length, 3);
-  const thirdEmbed = setup.sentMessages[2].embeds[0].toJSON();
+  const thirdEmbed = allLogs(setup)[2].embeds[0].toJSON();
   assert.equal(
     thirdEmbed.fields?.find((field) => field.name === "Repeat offender")?.value,
     "3+ unauthorised assignments",
   );
-  const firstEmbed = setup.sentMessages[0].embeds[0].toJSON();
+  const firstEmbed = allLogs(setup)[0].embeds[0].toJSON();
   assert.equal(
     firstEmbed.fields?.some((field) => field.name === "Repeat offender"),
     false,
@@ -800,7 +976,7 @@ test("does not remove a blacklisted grant given by the server owner", async () =
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -851,7 +1027,7 @@ test("keeps watched roles assigned by a staff admin (not whitelisted)", async ()
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -870,7 +1046,7 @@ test("reverts watched roles assigned by a Discord Administrator (no admin role, 
 
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
   assert.equal(setup.dms.length, 1);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
 });
 
 test("does not remove a blacklisted grant given by a staff admin", async () => {
@@ -886,7 +1062,7 @@ test("does not remove a blacklisted grant given by a staff admin", async () => {
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -947,7 +1123,7 @@ test("removes an FG role a non-whitelisted member with Manage Roles gives to the
   );
 
   assert.deepEqual(setup.removedRoleIds, [[FG_ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   assert.equal(getLoggedEmbed(setup).title, "Unauthorized role assignment");
   assert.equal(setup.dms.length, 1);
   assert.equal(getDmEmbed(setup).title, "Role removed");
@@ -970,7 +1146,7 @@ test("removes an FG role an unauthorised member gives to someone else", async ()
   );
 
   assert.deepEqual(setup.removedRoleIds, [[FG_ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   assert.equal(setup.dms.length, 1);
 });
 
@@ -991,7 +1167,7 @@ test("keeps an FG role its owner gives to themselves", async () => {
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -1033,7 +1209,7 @@ test("keeps an FG role a staff admin gives to someone else", async () => {
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -1054,7 +1230,7 @@ test("keeps an FG role an authorised sharer gives to someone else", async () => 
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -1078,7 +1254,7 @@ test("flags a repeat offender on the third unauthorised FG self-grant", async ()
   }
 
   assert.equal(setup.removedRoleIds.length, 3);
-  const thirdEmbed = setup.sentMessages[2].embeds[0].toJSON();
+  const thirdEmbed = allLogs(setup)[2].embeds[0].toJSON();
   assert.equal(
     thirdEmbed.fields?.find((field) => field.name === "Repeat offender")?.value,
     "3+ unauthorised assignments",
@@ -1136,7 +1312,7 @@ test("reverts an FG role self-grant when the cached member still holds an admin 
 
   assert.deepEqual(setup.removedRoleIds, [[FG_ROLE_ID]]);
   assert.equal(setup.dms.length, 1);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   // The authorisation fetch went to the API (force), it did not trust
   // the cache — that is what makes the stale admin role invisible.
   assert.ok(
@@ -1159,7 +1335,7 @@ test("does nothing when the target no longer holds the watched role", async () =
 
   assert.deepEqual(setup.removedRoleIds, []);
   assert.equal(setup.dms.length, 0);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(getOffenseCount(GUILD_ID, UNAPPROVED_ACTOR_ID), 0);
 });
 
@@ -1184,7 +1360,7 @@ test("sweepMissedGrants re-checks recent entries and skips old ones", async () =
 
   // Only the recent grant was re-checked and removed.
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
 });
 
 test("sweepMissedGrants never throws when the audit log cannot be read", async () => {
@@ -1234,6 +1410,26 @@ test("parseAuditReasonRequester pulls the requester out of Bleed and Greed audit
     username: "weak3",
     matched: "added role by weak3#1234",
   });
+  // Bleed writes "added role(s) by <name>" when several roles are
+  // added at once — the "(s)" must not break the match.
+  assert.deepEqual(parseAuditReasonRequester("added role(s) by foreverishh"), {
+    id: null,
+    username: "foreverishh",
+    matched: "added role(s) by foreverishh",
+  });
+  assert.deepEqual(parseAuditReasonRequester("added roles by weak3"), {
+    id: null,
+    username: "weak3",
+    matched: "added roles by weak3",
+  });
+  assert.deepEqual(
+    parseAuditReasonRequester("added role(s) by 141414141414141414"),
+    {
+      id: "141414141414141414",
+      username: null,
+      matched: "added role(s) by 141414141414141414",
+    },
+  );
   // Greed: username plus the user ID in parentheses — the ID is
   // authoritative, the name is the fallback.
   assert.deepEqual(
@@ -1257,6 +1453,14 @@ test("parseAuditReasonRequester pulls the requester out of Bleed and Greed audit
     username: "1umk",
     matched: "Role update by 1umk",
   });
+  assert.deepEqual(
+    parseAuditReasonRequester("Role update(s) by 1umk (763299524789141525)"),
+    {
+      id: "763299524789141525",
+      username: "1umk",
+      matched: "Role update(s) by 1umk (763299524789141525)",
+    },
+  );
   assert.equal(parseAuditReasonRequester("something else entirely"), null);
   assert.equal(parseAuditReasonRequester("added role by"), null);
   assert.equal(parseAuditReasonRequester("role update by"), null);
@@ -1312,7 +1516,7 @@ test("removes a Bleed grant when the audit reason names an unauthorised requeste
   );
 
   assert.deepEqual(setup.removedRoleIds, [[FG_ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   const embed = getLoggedEmbed(setup);
   assert.equal(embed.title, "Unauthorized role assignment");
   assert.equal(
@@ -1322,6 +1526,46 @@ test("removes a Bleed grant when the audit reason names an unauthorised requeste
   assert.equal(
     embed.fields?.find((field) => field.name === "Attribution")?.value,
     "Audit reason: added role by weak3",
+  );
+  // The DM goes to weak3, the human — never to the Bleed bot.
+  assert.equal(setup.dms.length, 1);
+  assert.equal(getDmEmbed(setup).title, "Role removed");
+  assert.equal(getOffenseCount(GUILD_ID, WEAK3_ID), 1);
+  assert.equal(getOffenseCount(GUILD_ID, BLEED_BOT_ID), 0);
+});
+
+test("removes a Bleed grant when several roles are added at once and the audit reason says role(s)", async () => {
+  // Bleed writes "added role(s) by <name>" for a multi-role grant —
+  // the "(s)" used to break the reason parse, so the grant was logged
+  // as "no assigner found" instead of naming the requester.
+  clearOffenses();
+  const setup = createSetup({
+    protectedRoleIds: [],
+    fgRoleId: FG_ROLE_ID,
+    fgRoleOwnerId: FG_OWNER_ID,
+    usernameMembers: [{ id: WEAK3_ID, username: "weak3" }],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-bleed-multi-denied", BLEED_BOT_ID, NOW, {
+      roleId: FG_ROLE_ID,
+      reason: "added role(s) by weak3",
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[FG_ROLE_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(embed.title, "Unauthorized role assignment");
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Assigned by")?.value,
+    `<@${WEAK3_ID}>`,
+  );
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Attribution")?.value,
+    "Audit reason: added role(s) by weak3",
   );
   // The DM goes to weak3, the human — never to the Bleed bot.
   assert.equal(setup.dms.length, 1);
@@ -1348,7 +1592,7 @@ test("removes a Bleed grant of a protected role when the audit reason names an u
   );
 
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   const embed = getLoggedEmbed(setup);
   assert.equal(
     embed.fields?.find((field) => field.name === "Assigned by")?.value,
@@ -1382,7 +1626,7 @@ test("falls back to the FG role owner when a Bleed grant has no audit reason", a
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -1402,7 +1646,7 @@ test("removes a Bleed grant with an unresolvable requester and no FG owner to fa
   );
 
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   const embed = getLoggedEmbed(setup);
   // No human could be attributed, so the log names the executor
   // (Bleed) and says so — and nobody is DM'd.
@@ -1489,7 +1733,7 @@ test("removes a Greed grant when the audit reason's ID names an unauthorised req
   );
 
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   const embed = getLoggedEmbed(setup);
   assert.equal(
     embed.fields?.find((field) => field.name === "Assigned by")?.value,
@@ -1525,7 +1769,7 @@ test("resolves a Greed reason without an ID by username", async () => {
   );
 
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   const embed = getLoggedEmbed(setup);
   assert.equal(
     embed.fields?.find((field) => field.name === "Assigned by")?.value,
@@ -1560,7 +1804,7 @@ test("falls back to the username in a Greed reason when the ID in it does not re
   );
 
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   const embed = getLoggedEmbed(setup);
   assert.equal(
     embed.fields?.find((field) => field.name === "Assigned by")?.value,
@@ -1596,7 +1840,7 @@ test("removes a Greed grant when neither the ID nor the username in the reason r
   );
 
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   const embed = getLoggedEmbed(setup);
   assert.equal(
     embed.fields?.find((field) => field.name === "Assigned by")?.value,
@@ -1626,7 +1870,7 @@ test("a whitelisted grant with no log channel set is allowed and sends nothing",
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
   assert.equal(getOffenseCount(GUILD_ID, ALLOWED_ACTOR_ID), 0);
 });
@@ -1652,7 +1896,7 @@ test("stays silent when a whitelisted FG owner shares their own FG role", async 
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -1672,7 +1916,7 @@ test("logs a whitelisted Discord Administrator's grant (Administrator alone is n
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   assert.equal(setup.dms.length, 0);
   assertAuthorizedLog(setup, ROLE_ID, UNAPPROVED_ACTOR_ID);
 });
@@ -1692,7 +1936,7 @@ test("stays silent when a whitelisted staff admin grants a protected role", asyn
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -1717,7 +1961,7 @@ test("stays silent when a whitelisted authorised sharer shares an FG role", asyn
   );
 
   assert.deepEqual(setup.removedRoleIds, []);
-  assert.equal(setup.sentMessages.length, 0);
+  assert.equal(totalLogs(setup), 0);
   assert.equal(setup.dms.length, 0);
 });
 
@@ -1734,7 +1978,7 @@ test("an unauthorised grant produces exactly one unauthorised log and no authori
   );
 
   assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
-  assert.equal(setup.sentMessages.length, 1);
+  assert.equal(totalLogs(setup), 1);
   const embed = getLoggedEmbed(setup);
   assert.equal(embed.title, "Unauthorized role assignment");
   assert.equal(setup.dms.length, 1);

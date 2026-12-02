@@ -23,6 +23,7 @@ import { clearOffenses } from "./offenders.js";
 const GUILD_ID = "111111111111111111";
 const MEMBER_ID = "222222222222222222";
 const ROLE_ID = "333333333333333333";
+const ROLE2_ID = "353535353535353535";
 const FG_ROLE_ID = "343434343434343434";
 const FG_OWNER_ID = "565656565656565656";
 const ALLOWED_ACTOR_ID = "444444444444444444";
@@ -33,6 +34,8 @@ const OWNER_ID = "999999999999999999";
 const BLEED_BOT_ID = "131313131313131313";
 const GREED_BOT_ID = "151515151515151515";
 const WEAK3_ID = "141414141414141414";
+const WILD_BOT_ID = "191919191919191919";
+const IINCARCERATED_ID = "181818181818181818";
 // The user ID from the live Greed audit entry the user screenshotted:
 // "Role update by 1umk (763299524789141525)".
 const ONEUMK_ID = "763299524789141525";
@@ -92,6 +95,10 @@ function createSetup(
     fgRoleSharers?: string[];
     fgStaffUserIds?: string[];
     fgStaffRoleIds?: string[];
+    /** Wild's own user id, as guild.client.user.id — the guard must
+     * never name Wild as the assigner, and verifyExecutor must never
+     * corroborate a grant to Wild's own id. */
+    botId?: string;
     // Simulates the discord.js cache: when set, a fetch WITHOUT
     // force returns a stale member whose Administrator bit is
     // actorCachedIsAdmin and whose roles are actorCachedRoleIds, while
@@ -102,8 +109,15 @@ function createSetup(
     actorCachedRoleIds?: string[];
     // Members resolvable by username (REST member search): Bleed's
     // audit reason names the requester by username ("added role by
-    // weak3"), and the guard resolves it to one of these.
-    usernameMembers?: Array<{ id: string; username: string; displayName?: string }>;
+    // weak3"), and the guard resolves it to one of these. Set bot:
+    // true for a bot user, to prove a reason naming a bot attributes
+    // to nobody.
+    usernameMembers?: Array<{
+      id: string;
+      username: string;
+      displayName?: string;
+      bot?: boolean;
+    }>;
     // User IDs a force fetch returns null for (simulates the real
     // API 404 for a member who is not in the guild): used to test
     // the fallback from a Greed reason's parenthesised ID to the
@@ -290,7 +304,7 @@ function createSetup(
   const usernameMembers = (options.usernameMembers ?? []).map((entry) => ({
     id: entry.id,
     displayName: entry.displayName ?? entry.username,
-    user: { bot: false, username: entry.username },
+    user: { bot: entry.bot ?? false, username: entry.username },
     permissions: { has: () => false },
     roles: {
       cache: {
@@ -357,6 +371,11 @@ function createSetup(
     id: GUILD_ID,
     name: "Test Server",
     ownerId: options.ownerId ?? OWNER_ID,
+    // Wild's own account, when the test says so: the guard reads
+    // guild.client.user.id to recognise its own grants.
+    ...(options.botId
+      ? { client: { user: { id: options.botId } } }
+      : {}),
     fetchAuditLogs: options.fetchAuditLogs,
     channels: {
       fetch: async () => channel,
@@ -405,6 +424,7 @@ function createSetup(
     roles: {
       cache: new Map([
         [ROLE_ID, { id: ROLE_ID }],
+        [ROLE2_ID, { id: ROLE2_ID }],
         [FG_ROLE_ID, { id: FG_ROLE_ID, name: "leen" }],
       ]),
     },
@@ -439,7 +459,16 @@ function createEntry(
   id: string,
   executorId: string | null,
   createdTimestamp: number = NOW,
-  entryOptions: { roleId?: string; targetId?: string; reason?: string | null } = {},
+  entryOptions: {
+    roleId?: string;
+    targetId?: string;
+    reason?: string | null;
+    /** Exact $add role ids. Defaults to [roleId, "777..."] — a
+     * second unwatched role, so exact-role-set matching is tested. */
+    roleIds?: string[];
+    /** Full changes override, e.g. a $remove alongside the $add. */
+    changes?: Array<{ key: string; new?: unknown; old?: unknown }>;
+  } = {},
 ): GuildAuditLogsEntry {
   return {
     id,
@@ -448,10 +477,13 @@ function createEntry(
     executorId,
     reason: entryOptions.reason ?? null,
     createdTimestamp,
-    changes: [
+    changes: entryOptions.changes ?? [
       {
         key: "$add",
-        new: [{ id: entryOptions.roleId ?? ROLE_ID }, { id: "777777777777777777" }],
+        new: (entryOptions.roleIds ?? [
+          entryOptions.roleId ?? ROLE_ID,
+          "777777777777777777",
+        ]).map((roleId) => ({ id: roleId })),
       },
     ],
   } as unknown as GuildAuditLogsEntry;
@@ -987,7 +1019,10 @@ test("still removes a grant when audit-log corroboration returns nothing", async
 test("verifyExecutor tolerates a guild with no fetchAuditLogs method", async () => {
   const setup = createSetup();
   const entry = createEntry("audit-no-fetch", UNAPPROVED_ACTOR_ID);
-  assert.equal(await verifyExecutor(entry, setup.guild), UNAPPROVED_ACTOR_ID);
+  assert.deepEqual(await verifyExecutor(entry, setup.guild), {
+    actorId: UNAPPROVED_ACTOR_ID,
+    fetchFailed: false,
+  });
 });
 
 test("isDangerousRole flags Administrator roles and only those", () => {
@@ -1541,6 +1576,117 @@ test("parseAuditReasonRequester pulls the requester out of Bleed and Greed audit
   assert.equal(parseAuditReasonRequester("role update by"), null);
   assert.equal(parseAuditReasonRequester(null), null);
   assert.equal(parseAuditReasonRequester(""), null);
+  // Bleed antinuke (live entries, 2026-12-02): the reason names the
+  // OFFENDER whose actions made Bleed act — the guard treats the
+  // named person as the giver of the grant being examined.
+  assert.deepEqual(
+    parseAuditReasonRequester(
+      "antinuke: iincarcerated gave or removed dangerous roles",
+    ),
+    {
+      id: null,
+      username: "iincarcerated",
+      matched: "antinuke: iincarcerated gave or removed dangerous roles",
+    },
+  );
+  assert.deepEqual(
+    parseAuditReasonRequester(
+      "antinuke permissions: dangerous permissions given by iincarcerated",
+    ),
+    {
+      id: null,
+      username: "iincarcerated",
+      matched:
+        "antinuke permissions: dangerous permissions given by iincarcerated",
+    },
+  );
+  assert.deepEqual(
+    parseAuditReasonRequester("antinuke: iincarcerated gave dangerous roles"),
+    {
+      id: null,
+      username: "iincarcerated",
+      matched: "antinuke: iincarcerated gave dangerous roles",
+    },
+  );
+  assert.deepEqual(
+    parseAuditReasonRequester(
+      "antinuke: iincarcerated removed dangerous roles",
+    ),
+    {
+      id: null,
+      username: "iincarcerated",
+      matched: "antinuke: iincarcerated removed dangerous roles",
+    },
+  );
+  assert.deepEqual(
+    parseAuditReasonRequester(
+      "antinuke role: dangerous roles given by iincarcerated",
+    ),
+    {
+      id: null,
+      username: "iincarcerated",
+      matched: "antinuke role: dangerous roles given by iincarcerated",
+    },
+  );
+  assert.deepEqual(
+    parseAuditReasonRequester(
+      "antinuke: iincarcerated (181818181818181818) gave or removed dangerous roles",
+    ),
+    {
+      id: "181818181818181818",
+      username: "iincarcerated",
+      matched:
+        "antinuke: iincarcerated (181818181818181818) gave or removed dangerous roles",
+    },
+  );
+  assert.deepEqual(
+    parseAuditReasonRequester(
+      "antinuke: 181818181818181818 gave or removed dangerous roles",
+    ),
+    {
+      id: "181818181818181818",
+      username: null,
+      matched: "antinuke: 181818181818181818 gave or removed dangerous roles",
+    },
+  );
+  assert.deepEqual(
+    parseAuditReasonRequester(
+      "ANTINUKE: Iincarcerated GAVE OR REMOVED Dangerous Roles",
+    ),
+    {
+      id: null,
+      username: "Iincarcerated",
+      matched: "ANTINUKE: Iincarcerated GAVE OR REMOVED Dangerous Roles",
+    },
+  );
+  // Wild's own FG grants name the giver by ID — for when another
+  // Wild-family bot is the executor.
+  assert.deepEqual(
+    parseAuditReasonRequester(
+      "FG role created by 444444444444444444 for 222222222222222222",
+    ),
+    {
+      id: "444444444444444444",
+      username: null,
+      matched: "FG role created by 444444444444444444",
+    },
+  );
+  assert.deepEqual(
+    parseAuditReasonRequester(
+      "FG role added by 444444444444444444 for 222222222222222222",
+    ),
+    {
+      id: "444444444444444444",
+      username: null,
+      matched: "FG role added by 444444444444444444",
+    },
+  );
+  // "FG role accepted by <target>" names the RECIPIENT, not the
+  // giver — it must never parse as a requester.
+  assert.equal(
+    parseAuditReasonRequester("FG role accepted by 222222222222222222"),
+    null,
+  );
 });
 
 test("allows a Bleed grant when the audit reason names a whitelisted requester", async () => {
@@ -1731,7 +1877,7 @@ test("removes a Bleed grant with an unresolvable requester and no FG owner to fa
   );
   assert.equal(
     embed.fields?.find((field) => field.name === "Attribution")?.value,
-    "No requester found in the audit reason",
+    "No requester found in the audit reason (performed by bleed)",
   );
   assert.equal(setup.dms.length, 0);
   assert.equal(getOffenseCount(GUILD_ID, BLEED_BOT_ID), 0);
@@ -1925,7 +2071,7 @@ test("removes a Greed grant when neither the ID nor the username in the reason r
   );
   assert.equal(
     embed.fields?.find((field) => field.name === "Attribution")?.value,
-    "No requester found in the audit reason",
+    "No requester found in the audit reason (performed by greed)",
   );
   assert.equal(setup.dms.length, 0);
   assert.equal(getOffenseCount(GUILD_ID, GREED_BOT_ID), 0);
@@ -2059,4 +2205,604 @@ test("an unauthorised grant produces exactly one unauthorised log and no authori
   const embed = getLoggedEmbed(setup);
   assert.equal(embed.title, "Unauthorized role assignment");
   assert.equal(setup.dms.length, 1);
+});
+
+test("attributes a Bleed antinuke Staff grant to the offender it names (the 2026-12-02 incident, active form)", async () => {
+  // The live incident: Bleed's antinuke added Staff to Chip, with the
+  // reason "antinuke: iincarcerated gave or removed dangerous roles".
+  // The old parser knew no antinuke form, so the grant was logged as
+  // unattributed and the bot itself was named as the assigner. Now
+  // the offender is attributed, DM'd, and counted — and the log names
+  // the human, not the bot.
+  clearOffenses();
+  const setup = createSetup({
+    usernameMembers: [{ id: IINCARCERATED_ID, username: "iincarcerated" }],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-antinuke-active", BLEED_BOT_ID, NOW, {
+      roleId: ROLE_ID,
+      reason: "antinuke: iincarcerated gave or removed dangerous roles",
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(embed.title, "Unauthorized role assignment");
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Assigned by")?.value,
+    `<@${IINCARCERATED_ID}>`,
+  );
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Attribution")?.value,
+    "Audit reason: antinuke: iincarcerated gave or removed dangerous roles",
+  );
+  assert.equal(setup.dms.length, 1);
+  assert.equal(getOffenseCount(GUILD_ID, IINCARCERATED_ID), 1);
+  assert.equal(getOffenseCount(GUILD_ID, BLEED_BOT_ID), 0);
+});
+
+test("attributes a Bleed antinuke Staff grant to the offender it names (the 2026-12-02 incident, passive form)", async () => {
+  // The second live reason from the same minute: "antinuke
+  // permissions: dangerous permissions given by iincarcerated".
+  clearOffenses();
+  const setup = createSetup({
+    usernameMembers: [{ id: IINCARCERATED_ID, username: "iincarcerated" }],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-antinuke-passive", BLEED_BOT_ID, NOW, {
+      roleId: ROLE_ID,
+      reason: "antinuke permissions: dangerous permissions given by iincarcerated",
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Assigned by")?.value,
+    `<@${IINCARCERATED_ID}>`,
+  );
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Attribution")?.value,
+    "Audit reason: antinuke permissions: dangerous permissions given by iincarcerated",
+  );
+  assert.equal(setup.dms.length, 1);
+  assert.equal(getOffenseCount(GUILD_ID, IINCARCERATED_ID), 1);
+  assert.equal(getOffenseCount(GUILD_ID, BLEED_BOT_ID), 0);
+});
+
+test("a bot executor with no audit reason is logged as unattributed and names the bot as the performer", async () => {
+  clearOffenses();
+  const setup = createSetup();
+
+  await guardAuditLogEntry(
+    createEntry("audit-bot-no-reason", BLEED_BOT_ID, NOW, {
+      roleId: ROLE_ID,
+      reason: null,
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Assigned by")?.value,
+    `<@${BLEED_BOT_ID}>`,
+  );
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Attribution")?.value,
+    "No audit reason on the entry (performed by bleed)",
+  );
+  assert.equal(setup.dms.length, 0);
+  assert.equal(getOffenseCount(GUILD_ID, BLEED_BOT_ID), 0);
+});
+
+test("a human executor with no audit reason gets no Attribution field", async () => {
+  clearOffenses();
+  const setup = createSetup();
+
+  await guardAuditLogEntry(
+    createEntry("audit-human-no-reason", UNAPPROVED_ACTOR_ID, NOW, {
+      roleId: ROLE_ID,
+      reason: null,
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Assigned by")?.value,
+    `<@${UNAPPROVED_ACTOR_ID}>`,
+  );
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Attribution"),
+    undefined,
+  );
+  assert.equal(setup.dms.length, 1);
+  assert.equal(getOffenseCount(GUILD_ID, UNAPPROVED_ACTOR_ID), 1);
+});
+
+test("verifyExecutor picks the closest matching entry when several match", async () => {
+  // Two candidates with the same added roles and different
+  // timestamps: the nearer one wins, even though the event's own
+  // executor is someone else entirely.
+  const entry = createEntry("audit-event", UNAPPROVED_ACTOR_ID, NOW);
+  const near = createEntry("audit-near", ALLOWED_ACTOR_ID, NOW - 1000);
+  const far = createEntry("audit-far", REPEAT_ACTOR_ID, NOW - 30_000);
+  const guild = {
+    fetchAuditLogs: async () => ({
+      entries: new Map([
+        ["audit-near", near],
+        ["audit-far", far],
+      ]),
+    }),
+  } as unknown as Guild;
+
+  assert.deepEqual(await verifyExecutor(entry, guild), {
+    actorId: ALLOWED_ACTOR_ID,
+    fetchFailed: false,
+  });
+});
+
+test("verifyExecutor prefers an exact role-set match over a closer partial match", async () => {
+  // The closer candidate only overlaps one role; the farther one
+  // added exactly the same set — the exact match wins.
+  const entry = createEntry("audit-event", UNAPPROVED_ACTOR_ID, NOW);
+  const partial = createEntry("audit-partial", ALLOWED_ACTOR_ID, NOW - 1000, {
+    roleIds: [ROLE_ID],
+  });
+  const exact = createEntry("audit-exact", REPEAT_ACTOR_ID, NOW - 30_000);
+  const guild = {
+    fetchAuditLogs: async () => ({
+      entries: new Map([
+        ["audit-partial", partial],
+        ["audit-exact", exact],
+      ]),
+    }),
+  } as unknown as Guild;
+
+  assert.deepEqual(await verifyExecutor(entry, guild), {
+    actorId: REPEAT_ACTOR_ID,
+    fetchFailed: false,
+  });
+});
+
+test("verifyExecutor falls back to the entry's own executor when two matches tie", async () => {
+  // Two candidates, same role set, same timestamp, different
+  // executors: the match is a guess, so the entry's own executor is
+  // used instead of picking one at random.
+  const entry = createEntry("audit-event", UNAPPROVED_ACTOR_ID, NOW);
+  const first = createEntry("audit-first", ALLOWED_ACTOR_ID, NOW - 1000);
+  const second = createEntry("audit-second", REPEAT_ACTOR_ID, NOW - 1000);
+  const guild = {
+    fetchAuditLogs: async () => ({
+      entries: new Map([
+        ["audit-first", first],
+        ["audit-second", second],
+      ]),
+    }),
+  } as unknown as Guild;
+
+  assert.deepEqual(await verifyExecutor(entry, guild), {
+    actorId: UNAPPROVED_ACTOR_ID,
+    fetchFailed: false,
+  });
+});
+
+test("verifyExecutor never corroborates a grant to Wild's own id", async () => {
+  // A Wild-executed candidate with the exact role set and the
+  // closest timestamp must be ignored: matching it would let an
+  // unwhitelisted human's grant stand on Wild's name. The next best
+  // (human) candidate wins instead; with only Wild as a candidate,
+  // there is no corroboration at all.
+  const entry = createEntry("audit-event", UNAPPROVED_ACTOR_ID, NOW);
+  const wildEntry = createEntry("audit-wild", WILD_BOT_ID, NOW - 1000);
+  const humanEntry = createEntry("audit-human", ALLOWED_ACTOR_ID, NOW - 2000, {
+    roleIds: [ROLE_ID],
+  });
+  const guild = {
+    client: { user: { id: WILD_BOT_ID } },
+    fetchAuditLogs: async () => ({
+      entries: new Map([
+        ["audit-wild", wildEntry],
+        ["audit-human", humanEntry],
+      ]),
+    }),
+  } as unknown as Guild;
+
+  assert.deepEqual(await verifyExecutor(entry, guild), {
+    actorId: ALLOWED_ACTOR_ID,
+    fetchFailed: false,
+  });
+
+  const wildOnlyGuild = {
+    client: { user: { id: WILD_BOT_ID } },
+    fetchAuditLogs: async () => ({
+      entries: new Map([["audit-wild", wildEntry]]),
+    }),
+  } as unknown as Guild;
+  assert.deepEqual(await verifyExecutor(entry, wildOnlyGuild), {
+    actorId: UNAPPROVED_ACTOR_ID,
+    fetchFailed: false,
+  });
+});
+
+test("verifyExecutor re-reads once when the entry itself is not yet in the audit log", async () => {
+  // Discord's audit-log read path can lag the gateway event: the
+  // first page is empty, the entry is there on the second read.
+  const entry = createEntry("audit-delayed", UNAPPROVED_ACTOR_ID, NOW);
+  let calls = 0;
+  const guild = {
+    fetchAuditLogs: async () => {
+      calls += 1;
+      return {
+        entries:
+          calls === 1 ? new Map() : new Map([["audit-delayed", entry]]),
+      };
+    },
+  } as unknown as Guild;
+
+  assert.deepEqual(await verifyExecutor(entry, guild), {
+    actorId: UNAPPROVED_ACTOR_ID,
+    fetchFailed: false,
+  });
+  assert.equal(calls, 2);
+});
+
+test("verifyExecutor reports a failed audit-log read instead of failing silently", async () => {
+  const entry = createEntry("audit-fetch-fails", UNAPPROVED_ACTOR_ID, NOW);
+  const guild = {
+    fetchAuditLogs: async () => {
+      throw new Error("Missing Access");
+    },
+  } as unknown as Guild;
+
+  assert.deepEqual(await verifyExecutor(entry, guild), {
+    actorId: UNAPPROVED_ACTOR_ID,
+    fetchFailed: true,
+  });
+});
+
+test("a failed audit-log read still reverts the grant and says so in the log", async () => {
+  clearOffenses();
+  const setup = createSetup({
+    fetchAuditLogs: async () => {
+      throw new Error("Missing Access");
+    },
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-read-fails", BLEED_BOT_ID, NOW, {
+      roleId: ROLE_ID,
+      reason: null,
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Assigned by")?.value,
+    `<@${BLEED_BOT_ID}>`,
+  );
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Attribution")?.value,
+    "Audit log could not be read — assigner unverified (performed by bleed)",
+  );
+  assert.equal(setup.dms.length, 0);
+  assert.equal(getOffenseCount(GUILD_ID, BLEED_BOT_ID), 0);
+});
+
+test("a giver who left the server is reverted but never DM'd or counted as an offender", async () => {
+  clearOffenses();
+  const setup = createSetup({
+    unresolvableUserIds: [UNAPPROVED_ACTOR_ID],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-giver-left", UNAPPROVED_ACTOR_ID, NOW, {
+      roleId: ROLE_ID,
+      reason: null,
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  // The audit entry still names the giver, so the log names them —
+  // but with nobody to tell and no confirmed human to warn, there is
+  // no DM and no offence.
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Assigned by")?.value,
+    `<@${UNAPPROVED_ACTOR_ID}>`,
+  );
+  assert.equal(setup.dms.length, 0);
+  assert.equal(getOffenseCount(GUILD_ID, UNAPPROVED_ACTOR_ID), 0);
+});
+
+test("an audit reason naming a bot by ID attributes to nobody", async () => {
+  clearOffenses();
+  const setup = createSetup();
+
+  await guardAuditLogEntry(
+    createEntry("audit-reason-names-bot-id", BLEED_BOT_ID, NOW, {
+      roleId: ROLE_ID,
+      reason: "added role by 131313131313131313",
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Assigned by")?.value,
+    `<@${BLEED_BOT_ID}>`,
+  );
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Attribution")?.value,
+    "No requester found in the audit reason (performed by bleed)",
+  );
+  assert.equal(setup.dms.length, 0);
+  assert.equal(getOffenseCount(GUILD_ID, BLEED_BOT_ID), 0);
+});
+
+test("an audit reason naming a bot by username attributes to nobody", async () => {
+  clearOffenses();
+  const setup = createSetup({
+    usernameMembers: [{ id: BLEED_BOT_ID, username: "bleed", bot: true }],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-reason-names-bot-name", BLEED_BOT_ID, NOW, {
+      roleId: ROLE_ID,
+      reason: "added role by bleed",
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Assigned by")?.value,
+    `<@${BLEED_BOT_ID}>`,
+  );
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Attribution")?.value,
+    "No requester found in the audit reason (performed by bleed)",
+  );
+  assert.equal(setup.dms.length, 0);
+  assert.equal(getOffenseCount(GUILD_ID, BLEED_BOT_ID), 0);
+});
+
+test("an unattributed grant adds no strike to the previously attributed human or the bot", async () => {
+  clearOffenses();
+  const setup = createSetup({
+    usernameMembers: [{ id: WEAK3_ID, username: "weak3" }],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-first-attributed", BLEED_BOT_ID, NOW, {
+      roleId: ROLE_ID,
+      reason: "added role by weak3",
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+  await guardAuditLogEntry(
+    createEntry("audit-second-unattributed", BLEED_BOT_ID, NOW + 1000, {
+      roleId: ROLE_ID,
+      reason: "some audit reason nobody has ever seen",
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID], [ROLE_ID]]);
+  assert.equal(totalLogs(setup), 2);
+  // Only the attributed grant DM'd weak3; the unattributed one
+  // DM'd nobody.
+  assert.equal(setup.dms.length, 1);
+  assert.equal(getOffenseCount(GUILD_ID, WEAK3_ID), 1);
+  assert.equal(getOffenseCount(GUILD_ID, BLEED_BOT_ID), 0);
+  const secondEmbed = allLogs(setup)[1].embeds[0].toJSON();
+  assert.equal(
+    secondEmbed.fields?.find((field) => field.name === "Attribution")?.value,
+    "No requester found in the audit reason (performed by bleed)",
+  );
+});
+
+test("sweepMissedGrants pages through a burst of grants instead of stopping at 10", async () => {
+  clearOffenses();
+  const entries = Array.from({ length: 55 }, (_, i) =>
+    createEntry(`audit-sweep-${i}`, UNAPPROVED_ACTOR_ID, NOW - i * 10_000, {
+      roleId: ROLE_ID,
+    }),
+  );
+  const setup = createSetup({
+    fetchAuditLogs: async (options: unknown) => {
+      const { limit, before } = (options ?? {}) as {
+        limit?: number;
+        before?: string;
+      };
+      let list = entries;
+      if (before) {
+        const idx = entries.findIndex((entry) => entry.id === before);
+        list = idx >= 0 ? entries.slice(idx + 1) : [];
+      }
+      return {
+        entries: new Map(
+          list.slice(0, limit ?? 50).map((entry) => [entry.id, entry]),
+        ),
+      };
+    },
+  });
+
+  await sweepMissedGrants(setup.guild, createStore(setup.settings), NOW);
+
+  assert.equal(setup.removedRoleIds.length, 55);
+  assert.equal(totalLogs(setup), 55);
+  assert.equal(setup.dms.length, 55);
+  assert.equal(getOffenseCount(GUILD_ID, UNAPPROVED_ACTOR_ID), 55);
+});
+
+test("a bulk update that adds and removes roles only acts on the added watched roles", async () => {
+  clearOffenses();
+  const setup = createSetup({
+    protectedRoleIds: [ROLE_ID, ROLE2_ID],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-bulk-add-remove", UNAPPROVED_ACTOR_ID, NOW, {
+      changes: [
+        { key: "$add", new: [{ id: ROLE_ID }] },
+        { key: "$remove", old: [{ id: ROLE2_ID }] },
+      ],
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  // Only the added role is removed and logged; the removed role is
+  // untouched — the guard never acts on $remove changes.
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Role(s)")?.value,
+    `<@&${ROLE_ID}>`,
+  );
+  assert.equal(setup.dms.length, 1);
+  assert.equal(getOffenseCount(GUILD_ID, UNAPPROVED_ACTOR_ID), 1);
+});
+
+test("a $remove-only audit entry produces no action at all", async () => {
+  clearOffenses();
+  const setup = createSetup({
+    protectedRoleIds: [ROLE_ID, ROLE2_ID],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-remove-only", UNAPPROVED_ACTOR_ID, NOW, {
+      changes: [{ key: "$remove", old: [{ id: ROLE_ID }] }],
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, []);
+  assert.equal(totalLogs(setup), 0);
+  assert.equal(setup.dms.length, 0);
+  assert.equal(getOffenseCount(GUILD_ID, UNAPPROVED_ACTOR_ID), 0);
+});
+
+test("multiple watched roles granted in one entry produce one log naming both roles", async () => {
+  clearOffenses();
+  const setup = createSetup({
+    protectedRoleIds: [ROLE_ID, ROLE2_ID],
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-multi-role", UNAPPROVED_ACTOR_ID, NOW, {
+      roleIds: [ROLE_ID, ROLE2_ID],
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID, ROLE2_ID]]);
+  assert.equal(totalLogs(setup), 1);
+  const embed = getLoggedEmbed(setup);
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Role(s)")?.value,
+    `<@&${ROLE_ID}>, <@&${ROLE2_ID}>`,
+  );
+  assert.equal(
+    embed.fields?.find((field) => field.name === "Assigned by")?.value,
+    `<@${UNAPPROVED_ACTOR_ID}>`,
+  );
+  assert.equal(setup.dms.length, 1);
+  assert.equal(getOffenseCount(GUILD_ID, UNAPPROVED_ACTOR_ID), 1);
+});
+
+test("a multi-actor grant logs one entry per actor group with its own attribution", async () => {
+  // One Bleed grant, no reason: the FG role falls back to its owner
+  // (who is told about the blacklist hit), the protected role has no
+  // human to attribute it to. Two logs, each naming only its own
+  // roles, actor, and attribution — never one merged entry.
+  clearOffenses();
+  const setup = createSetup({
+    protectedRoleIds: [ROLE_ID],
+    fgRoleId: FG_ROLE_ID,
+    fgRoleOwnerId: FG_OWNER_ID,
+    blacklist: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-multi-actor", BLEED_BOT_ID, NOW, {
+      roleIds: [ROLE_ID, FG_ROLE_ID],
+      reason: null,
+    }),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, [[ROLE_ID, FG_ROLE_ID]]);
+  assert.equal(totalLogs(setup), 2);
+  const embeds = allLogs(setup).map((message) =>
+    message.embeds[0].toJSON(),
+  );
+  const byActor = (actorId: string) =>
+    embeds.find(
+      (embed) =>
+        embed.fields?.find((field) => field.name === "Assigned by")?.value ===
+        `<@${actorId}>`,
+    );
+  const bleedEmbed = byActor(BLEED_BOT_ID);
+  assert.equal(
+    bleedEmbed?.fields?.find((field) => field.name === "Role(s)")?.value,
+    `<@&${ROLE_ID}>`,
+  );
+  assert.equal(
+    bleedEmbed?.fields?.find((field) => field.name === "Attribution")?.value,
+    "No audit reason on the entry (performed by bleed)",
+  );
+  const ownerEmbed = byActor(FG_OWNER_ID);
+  assert.equal(
+    ownerEmbed?.fields?.find((field) => field.name === "Role(s)")?.value,
+    `<@&${FG_ROLE_ID}>`,
+  );
+  assert.equal(ownerEmbed?.title, "Blacklisted role assignment");
+  assert.equal(
+    ownerEmbed?.fields?.find((field) => field.name === "Reason")?.value,
+    "The member is blacklisted from this role.",
+  );
+  assert.equal(
+    ownerEmbed?.fields?.find((field) => field.name === "Attribution")?.value,
+    "Attributed to the FG role owner (no requester in the audit reason)",
+  );
+  // Only the FG owner is DM'd (about the blacklist hit); the
+  // unattributed protected role DM's nobody.
+  assert.equal(setup.dms.length, 1);
+  assert.equal(getOffenseCount(GUILD_ID, FG_OWNER_ID), 0);
+  assert.equal(getOffenseCount(GUILD_ID, BLEED_BOT_ID), 0);
 });

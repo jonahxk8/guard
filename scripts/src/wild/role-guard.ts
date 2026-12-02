@@ -55,18 +55,36 @@ export function getUnmanageableRoleIds(
   });
 }
 
+/**
+ * The $add role IDs in an audit entry. Only $add is read: a bulk
+ * update can both add and remove roles in one entry, and the guard
+ * must only ever act on the roles that were ADDED. Defensive about
+ * malformed entries — a missing or non-array `changes` (or a bare
+ * string ID instead of a role object) yields no roles instead of
+ * throwing, so one odd entry can never take the guard down with it
+ * and leave the grant standing.
+ */
 function getAddedRoleIds(entry: GuildAuditLogsEntry): string[] {
   const roleIds = new Set<string>();
-  for (const change of entry.changes) {
-    if (change.key !== "$add" || !Array.isArray(change.new)) continue;
-    for (const value of change.new) {
+  const changes = (entry as { changes?: unknown }).changes;
+  if (!Array.isArray(changes)) return [];
+  for (const change of changes) {
+    if (!change || typeof change !== "object") continue;
+    if ((change as { key?: unknown }).key !== "$add") continue;
+    const values = (change as { new?: unknown }).new;
+    if (!Array.isArray(values)) continue;
+    for (const value of values) {
+      if (typeof value === "string") {
+        roleIds.add(value);
+        continue;
+      }
       if (
         typeof value === "object" &&
         value !== null &&
         "id" in value &&
-        typeof value.id === "string"
+        typeof (value as { id?: unknown }).id === "string"
       ) {
-        roleIds.add(value.id);
+        roleIds.add((value as { id: string }).id);
       }
     }
   }
@@ -85,61 +103,186 @@ function auditLogCandidates(logs: unknown): GuildAuditLogsEntry[] {
   return [];
 }
 
+/** How the executor of an audit entry was established. */
+export interface ExecutorVerification {
+  /** The executor id, or null when no executor is known anywhere. */
+  actorId: string | null;
+  /**
+   * True when the audit-log read itself failed (missing View Audit
+   * Log, network error) — the actor above is then the entry's own
+   * executor, uncorroborated. The guard still fails closed on it;
+   * the log entry says the audit log could not be read.
+   */
+  fetchFailed: boolean;
+}
+
+/** Corroboration reads this many recent entries: a burst of role
+ * activity (an antinuke firing, several grants in one minute) can
+ * push the entry being checked out of a 10-entry page. */
+const VERIFY_FETCH_LIMIT = 50;
+
+/**
+ * One re-read when the entry itself is missing from the first page:
+ * Discord's audit-log read path can lag the gateway event that
+ * delivered the entry. Only fires when the first page holds no match
+ * at all — never on a fetch error, which a retry cannot fix.
+ */
+const VERIFY_RETRY_MS = 500;
+
 /**
  * Corroborate an audit-log entry against the guild's audit log.
  *
- * Fetches up to 10 recent MemberRoleUpdate entries and looks for one that
- * matches this entry by id, or by target + at least one added role + a
- * timestamp within 60 seconds. Returns the corroborating entry's executor,
- * or this entry's own executor when no corroboration is available (the
- * event itself is still the best evidence we have). Returns null only when
- * no executor is known anywhere — callers must treat that as unverified
- * and fail closed.
+ * Reads up to 50 recent MemberRoleUpdate entries and looks for the
+ * entry itself by id; failing that, for the best fuzzy match — same
+ * target, overlapping added roles, timestamp within 60 seconds —
+ * scored exact $add-set match first, then most overlapping roles,
+ * then closest timestamp. Two equally good candidates naming
+ * different executors are ambiguous, so the entry's own executor is
+ * used instead of guessing: a guessed executor can DM and punish
+ * the wrong person.
  *
- * Never throws, and tolerates guild objects without fetchAuditLogs (mocks
- * and partial guilds): in that case the event's executor is returned as-is.
+ * A candidate executed by Wild itself is never a corroboration:
+ * Wild only adds roles through its own FG flows (which are allowed
+ * by id), so matching one would let an unwhitelisted human's grant
+ * stand on Wild's name — a fail-open. The entry's own id-match may
+ * still return Wild: that entry IS Wild's own grant, and it is
+ * allowed.
+ *
+ * Returns the corroborating entry's executor, or this entry's own
+ * executor when no corroboration is available (the event itself is
+ * still the best evidence we have). Returns null only when no
+ * executor is known anywhere — callers must treat that as
+ * unverified and fail closed.
+ *
+ * Never throws, and tolerates guild objects without fetchAuditLogs
+ * (mocks and partial guilds): in that case the event's executor is
+ * returned as-is, with no fetch failure recorded.
  */
 export async function verifyExecutor(
   entry: GuildAuditLogsEntry,
   guild: Guild,
-): Promise<string | null> {
+): Promise<ExecutorVerification> {
   const fallback = entry.executorId ?? null;
   const fetchAuditLogs = (
     guild as unknown as { fetchAuditLogs?: unknown }
   ).fetchAuditLogs;
-  if (typeof fetchAuditLogs !== "function") return fallback;
-
-  let logs: unknown;
-  try {
-    logs = await (
-      fetchAuditLogs as (
-        options: { type: AuditLogEvent; limit: number },
-      ) => Promise<unknown>
-    ).call(guild, { type: AuditLogEvent.MemberRoleUpdate, limit: 10 });
-  } catch {
-    return fallback;
+  if (typeof fetchAuditLogs !== "function") {
+    return { actorId: fallback, fetchFailed: false };
   }
+  const botId = guild.client?.user?.id ?? null;
 
-  const addedRoleIds = new Set(getAddedRoleIds(entry));
-  for (const candidate of auditLogCandidates(logs)) {
-    if (candidate.id === entry.id) {
-      return candidate.executorId ?? null;
+  const readPage = async (): Promise<
+    GuildAuditLogsEntry[] | "failed"
+  > => {
+    let logs: unknown;
+    try {
+      logs = await (
+        fetchAuditLogs as (
+          options: { type: AuditLogEvent; limit: number },
+        ) => Promise<unknown>
+      ).call(guild, {
+        type: AuditLogEvent.MemberRoleUpdate,
+        limit: VERIFY_FETCH_LIMIT,
+      });
+    } catch (error) {
+      console.error(
+        `[wild] guard: could not read the audit log to corroborate entry ${
+          entry.id ?? "(no id)"
+        }: ${describeDiscordError(error)}`,
+      );
+      return "failed";
     }
-    if (candidate.targetId !== entry.targetId) continue;
+    return auditLogCandidates(logs);
+  };
+
+  const scoreCandidate = (
+    candidate: GuildAuditLogsEntry,
+    entryAdded: Set<string>,
+  ): { exact: boolean; overlap: number; deltaMs: number } | null => {
+    if (candidate.targetId !== entry.targetId) return null;
+    if (!candidate.executorId) return null;
+    if (botId && candidate.executorId === botId) return null;
     const candidateAdded = getAddedRoleIds(candidate);
-    if (!candidateAdded.some((roleId) => addedRoleIds.has(roleId))) continue;
+    const overlap = candidateAdded.filter((id) =>
+      entryAdded.has(id),
+    ).length;
+    if (overlap === 0) return null;
     const entryTime = entry.createdTimestamp;
     const candidateTime = candidate.createdTimestamp;
     if (
-      typeof entryTime === "number" &&
-      typeof candidateTime === "number" &&
+      typeof entryTime !== "number" ||
+      typeof candidateTime !== "number" ||
       Math.abs(candidateTime - entryTime) > 60_000
     ) {
-      continue;
+      return null;
     }
-    if (candidate.executorId) return candidate.executorId;
+    const exact =
+      candidateAdded.length === entryAdded.size &&
+      candidateAdded.every((id) => entryAdded.has(id));
+    return { exact, overlap, deltaMs: Math.abs(candidateTime - entryTime) };
+  };
+
+  // Returns undefined when nothing matches at all (the caller
+  // decides: retry once, then fall back to the entry's own executor).
+  const corroborate = (
+    candidates: GuildAuditLogsEntry[],
+  ): string | null | undefined => {
+    for (const candidate of candidates) {
+      if (candidate.id === entry.id) {
+        return candidate.executorId ?? null;
+      }
+    }
+    const entryAdded = new Set(getAddedRoleIds(entry));
+    let best: {
+      executorId: string;
+      exact: boolean;
+      overlap: number;
+      deltaMs: number;
+    } | null = null;
+    let ambiguous = false;
+    for (const candidate of candidates) {
+      const score = scoreCandidate(candidate, entryAdded);
+      if (!score || !candidate.executorId) continue;
+      if (!best) {
+        best = { executorId: candidate.executorId, ...score };
+        ambiguous = false;
+        continue;
+      }
+      const better =
+        (score.exact && !best.exact) ||
+        (score.exact === best.exact && score.overlap > best.overlap) ||
+        (score.exact === best.exact &&
+          score.overlap === best.overlap &&
+          score.deltaMs < best.deltaMs);
+      const tied =
+        score.exact === best.exact &&
+        score.overlap === best.overlap &&
+        score.deltaMs === best.deltaMs &&
+        candidate.executorId !== best.executorId;
+      if (better) {
+        best = { executorId: candidate.executorId, ...score };
+        ambiguous = false;
+      } else if (tied) {
+        ambiguous = true;
+      }
+    }
+    if (ambiguous) return fallback;
+    return best ? best.executorId : undefined;
+  };
+
+  let page = await readPage();
+  if (page === "failed") return { actorId: fallback, fetchFailed: true };
+  let matched = corroborate(page);
+  if (matched === undefined) {
+    await new Promise((resolve) => setTimeout(resolve, VERIFY_RETRY_MS));
+    page = await readPage();
+    if (page === "failed") return { actorId: fallback, fetchFailed: true };
+    matched = corroborate(page);
   }
-  return fallback;
+  if (matched === undefined) {
+    return { actorId: fallback, fetchFailed: false };
+  }
+  return { actorId: matched, fetchFailed: false };
 }
 
 /** Name of the webhook the bot's logs go out through, like Bleed's logs. */
@@ -278,16 +421,34 @@ export async function sendLog(
 }
 
 /**
- * Parse the human who asked another bot to assign a role, from the
- * audit entry's reason. Bleed passes a reason like "added role by
- * weak3" for one role, and "added role(s) by weak3" when several
- * roles are added at once, and Greed passes one like
- * "Role update by 1umk (763299524789141525)" — username, plus the
- * user ID in parentheses. Discord stores the reason on the audit
- * entry. The ID, when present, is authoritative: usernames can change
- * or be reused, IDs cannot. Tolerates surrounding text and case; a
- * trailing "#1234" discriminator or trailing punctuation is stripped
- * from the username. Returns null when the reason names no requester.
+ * Parse the human behind a bot-executed role grant, from the audit
+ * entry's reason. Discord stores the reason on the audit entry.
+ *
+ * - Greed: "Role update by <name> (<id>)" — username, plus the user
+ *   ID in parentheses.
+ * - Bleed: "added role by <name>" for one role, "added role(s) by
+ *   <name>" when several roles are added at once.
+ * - Bleed antinuke: "antinuke: <name> gave or removed dangerous
+ *   roles" and "antinuke permissions: dangerous permissions given by
+ *   <name>" (also "dangerous roles given by <name>", and the "gave"
+ *   / "removed" verb variants). The named person here is the
+ *   OFFENDER whose actions made Bleed act — not a human who asked
+ *   Bleed to add the role. For the grant being examined, Wild still
+ *   treats the named person as the giver: the grant exists because
+ *   of them, so the whitelist check, the DM, and the offence all
+ *   land on them. If a Bleed antinuke action itself should ever
+ *   stand untouched, that is a policy change, not a parser fix.
+ * - Wild itself: "FG role created by <id> for <target>" and
+ *   "FG role added by <id> for <target>" — the giver's user ID.
+ *   "FG role accepted by <target>" deliberately does NOT parse: it
+ *   names the member who received the role, not the giver, and
+ *   treating the target as the giver would DM and punish the wrong
+ *   person.
+ *
+ * The ID, when present, is authoritative: usernames can change or be
+ * reused, IDs cannot. Tolerates surrounding text and case; a trailing
+ * "#1234" discriminator or trailing punctuation is stripped from the
+ * username. Returns null when the reason names no requester.
  */
 export interface AuditReasonRequester {
   /** User ID when the reason carries one (Greed's parenthesised ID, or a bare ID). */
@@ -302,6 +463,28 @@ function cleanReasonUsername(token: string): string {
   return token.replace(/#\d{4}$/, "").replace(/[.,;:!?]+$/, "");
 }
 
+/**
+ * One token from a reason into a requester: a bare 17–19 digit token
+ * is a user ID, anything else is a username (with an optional
+ * parenthesised ID alongside it, which wins when present).
+ */
+function requesterFromToken(
+  token: string,
+  id: string | undefined,
+  matched: string,
+): AuditReasonRequester | null {
+  if (/^\d{17,19}$/.test(token)) {
+    return { id: token, username: null, matched };
+  }
+  const username = cleanReasonUsername(token);
+  if (!username && !id) return null;
+  return {
+    id: id ?? null,
+    username: username.length > 0 ? username : null,
+    matched,
+  };
+}
+
 export function parseAuditReasonRequester(
   reason: string | null | undefined,
 ): AuditReasonRequester | null {
@@ -313,26 +496,57 @@ export function parseAuditReasonRequester(
     reason,
   );
   if (greed) {
-    const username = cleanReasonUsername(greed[1]);
-    if (!username && !greed[2]) return null;
-    return {
-      id: greed[2] ?? null,
-      username: username.length > 0 ? username : null,
-      matched: greed[0],
-    };
+    return requesterFromToken(greed[1], greed[2], greed[0]);
   }
   // Bleed: "added role by <token>" for one role, "added role(s) by
   // <token>" when several roles are added at once — a bare 17–19
   // digit token is a user ID, anything else is a username.
   const bleed = /added roles?(?:\(s\))?\s+by\s+([^\s,;]+)/i.exec(reason);
-  if (!bleed) return null;
-  const token = bleed[1];
-  if (/^\d{17,19}$/.test(token)) {
-    return { id: token, username: null, matched: bleed[0] };
+  if (bleed) {
+    return requesterFromToken(bleed[1], undefined, bleed[0]);
   }
-  const username = cleanReasonUsername(token);
-  if (!username) return null;
-  return { id: null, username, matched: bleed[0] };
+  // Bleed antinuke: the reason names the offender, not a requester —
+  // see the doc comment above for why the offender is treated as the
+  // giver. Two shapes, from live audit entries (2026-12-02):
+  // "antinuke: <name> gave or removed dangerous roles" and
+  // "antinuke permissions: dangerous permissions given by <name>".
+  // The verb varies ("gave", "gave or removed", "removed"), and the
+  // passive shape covers both permissions and roles.
+  const antinukeActive =
+    /antinuke\b[^:]*:\s*([^\s,;()]+)(?:\s*\(\s*(\d{17,19})\s*\))?\s+(?:gave(?:\s+or\s+removed)?|removed)\s+dangerous\s+roles/i.exec(
+      reason,
+    );
+  if (antinukeActive) {
+    return requesterFromToken(
+      antinukeActive[1],
+      antinukeActive[2],
+      antinukeActive[0],
+    );
+  }
+  const antinukePassive =
+    /antinuke\b[^:]*:\s*dangerous\s+(?:permissions|roles)\s+given\s+by\s+([^\s,;()]+)(?:\s*\(\s*(\d{17,19})\s*\))?/i.exec(
+      reason,
+    );
+  if (antinukePassive) {
+    return requesterFromToken(
+      antinukePassive[1],
+      antinukePassive[2],
+      antinukePassive[0],
+    );
+  }
+  // Wild's own FG grants: "FG role created by <id> for <target>"
+  // and "FG role added by <id> for <target>" — the giver's ID, for
+  // when another Wild-family bot (a second copy in the server) is
+  // the executor. "FG role accepted by <target>" is deliberately
+  // not matched: it names the recipient, not the giver.
+  const wildFg =
+    /FG role (?:created|added) by\s+([^\s,;()]+)(?:\s*\(\s*(\d{17,19})\s*\))?/i.exec(
+      reason,
+    );
+  if (wildFg) {
+    return requesterFromToken(wildFg[1], wildFg[2], wildFg[0]);
+  }
+  return null;
 }
 
 /**
@@ -343,6 +557,14 @@ export function parseAuditReasonRequester(
  * match (case-insensitive) against the member cache, then a REST
  * member search. Exactly one exact username match is required —
  * zero or several matches means the username does not resolve.
+ *
+ * Only a HUMAN member is ever returned: a reason naming a bot (its
+ * ID, or a username that belongs to a bot) attributes to nobody.
+ * Otherwise the guard would DM a bot, record offences against it,
+ * and the log could flag a bot as a repeat offender. When the ID
+ * resolves to a bot, the username in the same reason is NOT tried —
+ * the ID is authoritative, and the namesake human is a different
+ * person.
  */
 async function resolveReasonRequester(
   guild: Guild,
@@ -350,7 +572,7 @@ async function resolveReasonRequester(
 ): Promise<GuildMember | null> {
   if (parsed.id) {
     const byId = await fetchMemberFresh(guild, parsed.id);
-    if (byId) return byId;
+    if (byId) return byId.user?.bot ? null : byId;
     // The ID did not resolve — fall back to the username in the same
     // reason, if there is one.
   }
@@ -368,7 +590,7 @@ async function resolveReasonRequester(
   const cached = cache?.find?.(
     (member) => member.user?.username?.toLowerCase() === lower,
   );
-  if (cached) return cached;
+  if (cached) return cached.user?.bot ? null : cached;
   const results = await guild.members
     .fetch({ query: parsed.username, limit: 10 })
     .catch(() => null);
@@ -376,7 +598,8 @@ async function resolveReasonRequester(
   const exact = [...results.values()].filter(
     (member) => member.user?.username?.toLowerCase() === lower,
   );
-  return exact.length === 1 ? exact[0] : null;
+  if (exact.length !== 1) return null;
+  return exact[0].user?.bot ? null : exact[0];
 }
 
 /**
@@ -625,14 +848,22 @@ async function logAuthorizedGrants(
   }
 }
 
-async function notifyActor(  guild: Guild,
+/**
+ * DM the giver about a removal. The actor is fetched fresh (never
+ * the cache — see fetchMemberFresh) and never DM'd when they are a
+ * bot or cannot be fetched (left the server, deleted): there is
+ * nobody to tell, and a bot must never be DM'd about a grant. A
+ * failed DM (closed DMs) is swallowed — it never breaks the guard.
+ */
+async function notifyActor(
+  guild: Guild,
   actorId: string,
   memberId: string,
   roleIds: string[],
 ): Promise<void> {
-  const actor = await guild.members.fetch(actorId).catch(() => null);
-  if (!actor || typeof actor.send !== "function") return;
-  const target = await guild.members.fetch(memberId).catch(() => null);
+  const actor = await fetchMemberFresh(guild, actorId);
+  if (!actor || actor.user?.bot || typeof actor.send !== "function") return;
+  const target = await fetchMemberFresh(guild, memberId);
   const roleNames = roleIds
     .map((roleId) =>
       roleDisplayName(
@@ -667,9 +898,9 @@ async function notifyRemovalFailed(
   roleIds: string[],
   actionNeeded: string,
 ): Promise<void> {
-  const actor = await guild.members.fetch(actorId).catch(() => null);
-  if (!actor || typeof actor.send !== "function") return;
-  const target = await guild.members.fetch(memberId).catch(() => null);
+  const actor = await fetchMemberFresh(guild, actorId);
+  if (!actor || actor.user?.bot || typeof actor.send !== "function") return;
+  const target = await fetchMemberFresh(guild, memberId);
   const roleNames = roleIds
     .map((roleId) =>
       roleDisplayName(
@@ -703,9 +934,9 @@ async function notifyBlacklistedActor(
   memberId: string,
   roleIds: string[],
 ): Promise<void> {
-  const actor = await guild.members.fetch(actorId).catch(() => null);
-  if (!actor || typeof actor.send !== "function") return;
-  const target = await guild.members.fetch(memberId).catch(() => null);
+  const actor = await fetchMemberFresh(guild, actorId);
+  if (!actor || actor.user?.bot || typeof actor.send !== "function") return;
+  const target = await fetchMemberFresh(guild, memberId);
   const roleNames = roleIds
     .map((roleId) =>
       roleDisplayName(
@@ -770,8 +1001,13 @@ export async function guardAuditLogEntry(
 
   // Corroborate the executor against the audit log. When no corroborating
   // entry is found and the executor is unknown, actorId stays null and the
-  // grant is still removed below (fail closed).
-  const actorId = await verifyExecutor(entry, guild);
+  // grant is still removed below (fail closed). When the audit-log read
+  // itself failed, auditLogReadFailed is true — the executor above is
+  // the entry's own, uncorroborated, and the log entry says so.
+  const { actorId, fetchFailed: auditLogReadFailed } = await verifyExecutor(
+    entry,
+    guild,
+  );
 
   // Fast path, no fetch: the executor is authorised by id for every
   // added role (server owner, Wild itself, whitelisted user, FG owner
@@ -783,21 +1019,36 @@ export async function guardAuditLogEntry(
       isAllowedById(actorId, guild, settings, roleId),
     );
 
-  // When the executor is NOT authorised by id, work out whether it is
-  // another bot (Bleed, Greed, or any bot — not Wild itself). The audit
-  // log names the bot, never the human who asked it to assign the
-  // role — but the bot passes a reason naming that human: Bleed writes
-  // "added role by weak3", Greed writes "Role update by 1umk
-  // (763299524789141525)". Only a fetch can tell a bot executor from
-  // a human one (the member cache is stale by design — no GuildMembers
+  // Bot-executed grants (policy): when the executor is NOT authorised
+  // by id, work out whether it is another bot (Bleed, Greed, or any
+  // bot — not Wild itself). The audit log names the bot, never the
+  // human who asked it to assign the role — but the bot passes a
+  // reason naming that human: Bleed writes "added role by weak3",
+  // Greed writes "Role update by 1umk (763299524789141525)", Bleed
+  // antinuke writes "antinuke: iincarcerated gave or removed
+  // dangerous roles". Only a fetch can tell a bot executor from a
+  // human one (the member cache is stale by design — no GuildMembers
   // intent), so this costs one force-fetch for non-id-authorised
-  // executors.
+  // executors. When the reason names no human, the grant is still
+  // reverted (fail closed) — the log says who performed it and that
+  // no assigner could be established, and nobody is DM'd or counted
+  // as an offender. Wild's own grants never reach this block: they
+  // are id-authorised above.
+  const botId = guild.client?.user?.id ?? null;
   let executorIsOtherBot = false;
   let executorBotName: string | null = null;
   let reasonActorId: string | null = null;
   let reasonAttributionNote: string | null = null;
-  if (!executorAllowedById && actorId && actorId !== guild.client?.user?.id) {
+  // True when the executor could not be fetched as a member at all
+  // (left the server, deleted): the audit entry still names them, so
+  // the grant is reverted and the log names them — but no offence is
+  // recorded against an id the guard cannot confirm is a human who
+  // can be warned, and nobody is DM'd. A bot that was removed from
+  // the server lands here too, and must never accrue strikes.
+  let executorUnresolvable = false;
+  if (!executorAllowedById && actorId && actorId !== botId) {
     const executorMember = await fetchMemberFresh(guild, actorId);
+    executorUnresolvable = !executorMember;
     executorIsOtherBot = Boolean(executorMember?.user?.bot);
     if (executorIsOtherBot) {
       executorBotName = executorMember?.user?.username ?? null;
@@ -829,7 +1080,18 @@ export async function guardAuditLogEntry(
     const ownerId = settings.fgRoles[roleId]
       ? settings.fgRoleOwners[roleId]
       : undefined;
-    effectiveActorByRole.set(roleId, ownerId ?? null);
+    // The owner only attributes the grant when they are a real human
+    // member who is still in the server: a bot, or someone who left,
+    // attributes to nobody (fail closed, log-only).
+    if (ownerId) {
+      const owner = await fetchMemberFresh(guild, ownerId);
+      effectiveActorByRole.set(
+        roleId,
+        owner && !owner.user?.bot ? ownerId : null,
+      );
+      continue;
+    }
+    effectiveActorByRole.set(roleId, null);
   }
 
   // Roles grouped by the human they are attributed to (null = no
@@ -849,28 +1111,72 @@ export async function guardAuditLogEntry(
     return groups;
   };
 
-  // The log names the single attributed human when there is exactly
-  // one; otherwise it names the executor (e.g. Bleed) when known, so
-  // the entry still says who performed the grant.
-  const logActorId = (roleIds: string[]): string | null => {
+  /**
+   * Who the log names as the assigner for one group of roles. Wild
+   * itself is NEVER named: when the only "actor" would be Wild,
+   * there is no human assigner to name (Wild's own grants are
+   * id-authorised and never logged as blocked — but defence in
+   * depth means a caller can still reach here with Wild's id, and
+   * the log must not present the bot as the assigner). A group with
+   * exactly one attributed human names them; a multi-actor group
+   * names the executor when known, so the entry still says who
+   * performed the grant; otherwise null, which the embed renders
+   * as "Unknown (audit log has no assigner)".
+   */
+  const resolveLogActorId = (roleIds: string[]): string | null => {
     const actors = [
       ...new Set(
         roleIds.map((roleId) => effectiveActorByRole.get(roleId) ?? null),
       ),
     ];
-    if (actors.length === 1 && actors[0]) return actors[0];
-    return actorId;
+    if (actors.length === 1 && actors[0]) {
+      if (actors[0] === botId) {
+        console.error(
+          `[wild] guard: refusing to log Wild itself as the assigner for roles ${roleIds.join(", ")}`,
+        );
+        return null;
+      }
+      return actors[0];
+    }
+    if (actorId && actorId !== botId) return actorId;
+    return null;
   };
 
   // Which attribution path was taken, for the log entry (bot executors
-  // only; human executors get the normal entry, no field).
-  const attributionNote = (): string | null => {
+  // only; human executors get the normal entry, no field). Per role
+  // group: the reason text when the human came from the audit reason,
+  // the FG-owner note when the owner attributed it, and — when nobody
+  // could be named — what the guard could not establish, so the entry
+  // stays truthful instead of implying a requester was found. A known
+  // bot executor is named as the performer.
+  const attributionNoteFor = (roleIds: string[]): string | null => {
     if (!executorIsOtherBot) return null;
-    if (reasonActorId) return reasonAttributionNote;
-    if ([...effectiveActorByRole.values()].some((id) => id)) {
+    const actors = [
+      ...new Set(
+        roleIds.map((roleId) => effectiveActorByRole.get(roleId) ?? null),
+      ),
+    ];
+    if (
+      actors.length === 1 &&
+      actors[0] &&
+      actors[0] === reasonActorId &&
+      reasonAttributionNote
+    ) {
+      return reasonAttributionNote;
+    }
+    if (actors.length === 1 && actors[0]) {
       return "Attributed to the FG role owner (no requester in the audit reason)";
     }
-    return "No requester found in the audit reason";
+    const performer = executorBotName
+      ? ` (performed by ${executorBotName})`
+      : "";
+    if (auditLogReadFailed) {
+      return `Audit log could not be read — assigner unverified${performer}`;
+    }
+    if (!entry.reason) {
+      return `No audit reason on the entry${performer}`;
+    }
+    return `No requester found in the audit reason${performer}`;
   };
 
   // Blacklist check, on the same flow as the unauthorised-giver check:
@@ -936,43 +1242,55 @@ export async function guardAuditLogEntry(
   // roles, and a cached member could claim roles it no longer has.
   const member = await fetchMemberFresh(guild, targetId);
   if (!member) {
+    // The target left the server (or was deleted) before the guard
+    // could act: the grant still fails closed — the roles are logged
+    // as blocked, and each attributed human is told the removal
+    // could not happen. One log per attributed actor group, so each
+    // group's actor, offence count, and attribution stay correct
+    // instead of being merged into a single "max" count and one
+    // shared actor.
     const unionRoleIds = [...new Set([...watchedRoleIds, ...blacklistedRoleIds])];
-    let offenseCount = 0;
-    for (const [attributed] of groupRolesByActor(watchedRoleIds)) {
-      if (!attributed) continue;
-      offenseCount = Math.max(
-        offenseCount,
-        recordOffense(guild.id, attributed),
-      );
-    }
     const actionNeeded =
       "Bot could not fetch the member to remove the role. Check its server permissions.";
-    await sendLog(
-      guild,
-      settings,
-      createBlockedAssignmentEmbed(
-        targetId,
-        unionRoleIds,
-        logActorId(unionRoleIds),
-        actionNeeded,
-        offenseCount,
-        blacklistedRoleIds.length > 0
-          ? watchedRoleIds.length > 0
-            ? "also"
-            : "only"
-          : undefined,
-        attributionNote(),
-      ),
-    );
     for (const [attributed, roles] of groupRolesByActor(unionRoleIds)) {
-      if (!attributed) continue;
-      await notifyRemovalFailed(
-        guild,
-        attributed,
-        targetId,
-        roles,
-        actionNeeded,
+      const watchedInGroup = roles.filter((roleId) =>
+        watchedRoleIds.includes(roleId),
       );
+      const blacklistedInGroup = roles.filter((roleId) =>
+        blacklistedRoleIds.includes(roleId),
+      );
+      const offenseCount =
+        attributed &&
+        watchedInGroup.length > 0 &&
+        !(attributed === actorId && executorUnresolvable)
+          ? recordOffense(guild.id, attributed)
+          : 0;
+      await sendLog(
+        guild,
+        settings,
+        createBlockedAssignmentEmbed(
+          targetId,
+          roles,
+          resolveLogActorId(roles),
+          actionNeeded,
+          offenseCount,
+          blacklistedInGroup.length > 0
+            ? watchedInGroup.length > 0
+              ? "also"
+              : "only"
+            : undefined,
+          attributionNoteFor(roles),
+        ),
+      );
+      if (attributed) {
+        await notifyRemovalFailed(
+          guild,
+          attributed,
+          targetId,
+          roles,
+          actionNeeded,
+        );
+      }
     }
     return;
   }
@@ -1003,11 +1321,18 @@ export async function guardAuditLogEntry(
   // "Role removed" DM, failure gets a "could not be removed" DM.
   // Each attributed human is DM'd about their own roles only; a grant
   // with no human to attribute it to is never DM'd.
-  let offenseCount = 0;
+  // Record the offence once per attributed human, keyed by actor so
+  // each group's log carries its own count — never a "max" count
+  // that belongs to nobody. The owner, staff admins, and the bot
+  // never reach this path (bypassed). A blacklist-only removal is
+  // not an offence by the giver — they were allowed to assign roles
+  // — so no offence is recorded for it.
+  const offenseCountByActor = new Map<string, number>();
   for (const [attributed] of groupRolesByActor(watchedRoleIds)) {
     if (!attributed) continue;
-    offenseCount = Math.max(
-      offenseCount,
+    if (attributed === actorId && executorUnresolvable) continue;
+    offenseCountByActor.set(
+      attributed,
       recordOffense(guild.id, attributed),
     );
   }
@@ -1068,19 +1393,39 @@ export async function guardAuditLogEntry(
     }
   }
 
-  await sendLog(
-    guild,
-    settings,
-    createBlockedAssignmentEmbed(
-      member.id,
-      removalRoleIds,
-      logActorId(removalRoleIds),
-      actionNeeded,
-      offenseCount,
-      blacklistNote,
-      attributionNote(),
-    ),
-  );
+  // One log per attributed actor group: each group's actor, offence
+  // count, blacklist note, and attribution stay correct. A single
+  // merged log would name the wrong actor for half the roles and
+  // report a "max" offence count that belongs to nobody.
+  for (const [groupActor, groupRoles] of groupRolesByActor(
+    removalRoleIds,
+  )) {
+    const groupWatched = groupRoles.filter((roleId) =>
+      watchedRoleIds.includes(roleId),
+    );
+    const groupBlacklisted = groupRoles.filter((roleId) =>
+      heldBlacklistedRoleIds.includes(roleId),
+    );
+    const groupBlacklistNote: "only" | "also" | undefined =
+      groupBlacklisted.length > 0
+        ? groupWatched.length > 0
+          ? "also"
+          : "only"
+        : undefined;
+    await sendLog(
+      guild,
+      settings,
+      createBlockedAssignmentEmbed(
+        member.id,
+        groupRoles,
+        resolveLogActorId(groupRoles),
+        actionNeeded,
+        groupActor ? offenseCountByActor.get(groupActor) ?? 0 : 0,
+        groupBlacklistNote,
+        attributionNoteFor(groupRoles),
+      ),
+    );
+  }
 }
 
 /**
@@ -1092,9 +1437,21 @@ export async function guardAuditLogEntry(
  * MemberRoleUpdate audit entries through the normal guard path. The
  * still-holds check inside `guardAuditLogEntry` makes this safe to
  * re-run: an entry already handled before the restart is skipped
- * because the target no longer holds the role. Never throws.
+ * because the target no longer holds the role.
+ *
+ * Pages through the audit log (50 per page, up to 3 pages / 150
+ * entries) so a burst of grants during the downtime is not cut off
+ * at 10: paging stops once the oldest fetched entry is older than
+ * the window, since entries arrive newest first. The 10-minute
+ * window itself is unchanged — a deliberate tradeoff against
+ * re-checking grants the bot already handled before the restart. A
+ * failed read is logged loudly and the sweep gives up — silently
+ * skipping would leave grants unchecked with nobody knowing.
+ * Never throws.
  */
 const SWEEP_WINDOW_MS = 10 * 60 * 1000;
+const SWEEP_PAGE_LIMIT = 50;
+const SWEEP_MAX_PAGES = 3;
 
 export async function sweepMissedGrants(
   guild: Guild,
@@ -1106,25 +1463,48 @@ export async function sweepMissedGrants(
   ).fetchAuditLogs;
   if (typeof fetchAuditLogs !== "function") return;
 
-  let logs: unknown;
-  try {
-    logs = await (
-      fetchAuditLogs as (
-        options: { type: AuditLogEvent; limit: number },
-      ) => Promise<unknown>
-    ).call(guild, { type: AuditLogEvent.MemberRoleUpdate, limit: 10 });
-  } catch {
-    return;
-  }
-
-  for (const entry of auditLogCandidates(logs)) {
-    if (
-      typeof entry.createdTimestamp === "number" &&
-      now - entry.createdTimestamp > SWEEP_WINDOW_MS
-    ) {
-      continue;
+  let before: string | undefined;
+  for (let page = 0; page < SWEEP_MAX_PAGES; page++) {
+    let logs: unknown;
+    try {
+      logs = await (
+        fetchAuditLogs as (
+          options: { type: AuditLogEvent; limit: number; before?: string },
+        ) => Promise<unknown>
+      ).call(guild, {
+        type: AuditLogEvent.MemberRoleUpdate,
+        limit: SWEEP_PAGE_LIMIT,
+        ...(before ? { before } : {}),
+      });
+    } catch (error) {
+      console.error(
+        `[wild] guard: startup sweep could not read the audit log: ${describeDiscordError(error)}`,
+      );
+      return;
     }
-    await guardAuditLogEntry(entry, guild, store).catch(() => undefined);
+    const entries = auditLogCandidates(logs);
+    if (entries.length === 0) return;
+    for (const entry of entries) {
+      if (
+        typeof entry.createdTimestamp === "number" &&
+        now - entry.createdTimestamp > SWEEP_WINDOW_MS
+      ) {
+        continue;
+      }
+      await guardAuditLogEntry(entry, guild, store).catch(() => undefined);
+    }
+    // Entries arrive newest first: once the oldest entry on a page
+    // is outside the window, no later page can hold anything
+    // in-window.
+    const oldest = entries[entries.length - 1];
+    if (
+      typeof oldest?.createdTimestamp === "number" &&
+      now - oldest.createdTimestamp > SWEEP_WINDOW_MS
+    ) {
+      return;
+    }
+    if (!oldest?.id) return;
+    before = oldest.id;
   }
 }
 

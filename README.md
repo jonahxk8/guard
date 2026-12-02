@@ -392,15 +392,62 @@ that bot as the executor — but the bot passes a reason naming the
 human who asked for it, so Wild reads that reason, checks that person
 against the whitelist, and if they aren't authorized the role is
 removed, they are DM'd, and it is logged — for FG and protected roles
-alike. The two reason formats: Bleed writes "added role by <user>"
-for one role, "added role(s) by <user>" when several are added at
-once;
-Greed writes "Role update by <name> (<user id>)". Wild uses the ID
-when one is present — it is authoritative, since usernames can change
-or be reused — and falls back to the name. If the reason is missing,
-Wild falls back to attributing the grant to the FG role's owner; if
-there is no one to attribute it to, the role is still removed and
-logged, with no DM.
+alike. The reason formats Wild understands:
+
+- Bleed: "added role by <user>" for one role, "added role(s) by
+  <user>" when several are added at once.
+- Greed: "Role update by <name> (<user id>)".
+- Bleed antinuke: "antinuke: <name> gave or removed dangerous
+  roles" and "antinuke permissions: dangerous permissions given by
+  <name>". These name the *offender* whose actions made Bleed act,
+  not someone who asked Bleed to add the role — Wild still treats the
+  named person as the giver of the grant being examined, so the
+  whitelist check, the DM, and the offence all land on them. (If a
+  Bleed antinuke action itself should ever stand untouched, that is a
+  policy change, not a parser fix.)
+- Wild itself: "FG role created by <user id> for <target>" and
+  "FG role added by <user id> for <target>" — for when another
+  Wild-family bot is the executor. "FG role accepted by <target>"
+  deliberately does not parse: it names the recipient, not the giver.
+
+Wild uses the ID when one is present — it is authoritative, since
+usernames can change or be reused — and falls back to the name. A
+reason naming a bot attributes to nobody: the guard never DMs a bot
+or records an offence against one. If the reason is missing, Wild
+falls back to attributing the grant to the FG role's owner (only when
+that owner is a real human member still in the server); if there is
+no one to attribute it to, the role is still removed and logged, with
+no DM and no offence.
+
+Bot-executed grants, in short: the reason is what identifies the
+human giver. When no human can be identified, the grant is still
+reverted (fail closed) — but the log says so plainly, naming the bot
+that performed it and what could not be established: "Audit log could
+not be read — assigner unverified", "No audit reason on the entry",
+or "No requester found in the audit reason". Wild itself is never
+named as the assigner: a grant Wild made is allowed by id, and a log
+entry that would name Wild as the assigner is treated as unknown
+instead.
+
+Corroboration: each audit-log event is checked against the guild's
+recent audit log (up to 50 entries). The entry itself is matched by
+id; failing that, the best fuzzy match — same target, overlapping
+added roles, timestamp within 60 seconds — scored exact role-set
+match first, then most overlapping roles, then closest timestamp.
+Two equally good matches naming different executors fall back to the
+entry's own executor instead of guessing, and a match executed by
+Wild itself is never used as corroboration (Wild's own grants are
+allowed by id, so matching one would let an unwhitelisted grant
+stand). If the entry is not in the first page at all, the audit log
+is re-read once after half a second, in case it had not landed yet.
+If the audit log cannot be read (missing View Audit Log, network
+error), the grant is still reverted and the log says the audit log
+could not be read.
+
+A giver who left the server is still reverted and named in the log
+(the audit entry names them), but is never DM'd and never counted as
+an offender. A bulk update that both adds and removes roles only ever
+acts on the added roles.
 
 ## FG roles — Bleed booster-role style
 

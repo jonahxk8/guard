@@ -17,7 +17,7 @@ import {
   sweepMissedGrants,
   verifyExecutor,
 } from "./role-guard.js";
-import { ADMIN_ROLE_IDS } from "./authorization.js";
+import { ADMIN_ROLE_IDS, BUILT_IN_WHITELIST_ROLE_IDS } from "./authorization.js";
 import { clearOffenses } from "./offenders.js";
 
 const GUILD_ID = "111111111111111111";
@@ -146,6 +146,11 @@ function createSetup(
     fgVcCategoryId: null,
     fgVcEnabled: false,
     fgVcLastRotationMs: null,
+    fgBoardEnabled: false,
+    fgBoardChannelId: null,
+    fgBoardMessageIds: { message: null, voice: null },
+    boardEmotesMessages: [],
+    boardEmotesVoice: [],
     fgMains: {},
   };
   const removedRoleIds: string[][] = [];
@@ -892,6 +897,66 @@ test("keeps a grant when the audit log corroborates a whitelisted executor", asy
 
   assert.deepEqual(setup.removedRoleIds, []);
   assertAuthorizedLog(setup, ROLE_ID, ALLOWED_ACTOR_ID);
+});
+
+test("keeps a grant by the built-in whitelisted user with an empty config", async () => {
+  // 1umk (763299524789141525) is coded into the bot: the guard's
+  // id-only fast path must let his grants stand even when the saved
+  // config lists nobody.
+  const setup = createSetup({
+    fetchAuditLogs: async () => ({
+      entries: new Map([
+        [
+          "audit-builtin",
+          {
+            id: "audit-builtin",
+            targetId: MEMBER_ID,
+            executorId: ONEUMK_ID,
+            createdTimestamp: NOW,
+            changes: [{ key: "$add", new: [{ id: ROLE_ID }] }],
+          },
+        ],
+      ]),
+    }),
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-builtin-user", UNAPPROVED_ACTOR_ID),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, []);
+  assertAuthorizedLog(setup, ROLE_ID, ONEUMK_ID);
+});
+
+test("keeps a grant by a member holding the built-in whitelisted role", async () => {
+  const setup = createSetup({
+    actorRoleIds: [...BUILT_IN_WHITELIST_ROLE_IDS],
+    fetchAuditLogs: async () => ({
+      entries: new Map([
+        [
+          "audit-builtin-role",
+          {
+            id: "audit-builtin-role",
+            targetId: MEMBER_ID,
+            executorId: UNAPPROVED_ACTOR_ID,
+            createdTimestamp: NOW,
+            changes: [{ key: "$add", new: [{ id: ROLE_ID }] }],
+          },
+        ],
+      ]),
+    }),
+  });
+
+  await guardAuditLogEntry(
+    createEntry("audit-builtin-role", UNAPPROVED_ACTOR_ID),
+    setup.guild,
+    createStore(setup.settings),
+  );
+
+  assert.deepEqual(setup.removedRoleIds, []);
+  assertAuthorizedLog(setup, ROLE_ID, UNAPPROVED_ACTOR_ID);
 });
 
 test("still removes a grant when audit-log corroboration returns nothing", async () => {
@@ -1714,11 +1779,13 @@ test("removes a Greed grant when the audit reason's ID names an unauthorised req
   // The ID in the reason belongs to "differentname"; a different
   // member holds the username "1umk". The ID is authoritative, so the
   // grant is attributed to the ID holder — never the namesake, never
-  // Greed itself.
+  // Greed itself. (The ID used to be 1umk's; 1umk is now a coded-in
+  // whitelisted user, so this test uses a fresh unauthorised ID.)
+  const ID_HOLDER_ID = "171717171717171717";
   clearOffenses();
   const setup = createSetup({
     usernameMembers: [
-      { id: ONEUMK_ID, username: "differentname" },
+      { id: ID_HOLDER_ID, username: "differentname" },
       { id: ONEUMK_NAME_ID, username: "1umk" },
     ],
   });
@@ -1726,7 +1793,7 @@ test("removes a Greed grant when the audit reason's ID names an unauthorised req
   await guardAuditLogEntry(
     createEntry("audit-greed-id-wins", GREED_BOT_ID, NOW, {
       roleId: ROLE_ID,
-      reason: "Role update by 1umk (763299524789141525)",
+      reason: "Role update by 1umk (171717171717171717)",
     }),
     setup.guild,
     createStore(setup.settings),
@@ -1737,16 +1804,16 @@ test("removes a Greed grant when the audit reason's ID names an unauthorised req
   const embed = getLoggedEmbed(setup);
   assert.equal(
     embed.fields?.find((field) => field.name === "Assigned by")?.value,
-    `<@${ONEUMK_ID}>`,
+    `<@${ID_HOLDER_ID}>`,
   );
   assert.equal(
     embed.fields?.find((field) => field.name === "Attribution")?.value,
-    "Audit reason: Role update by 1umk (763299524789141525)",
+    "Audit reason: Role update by 1umk (171717171717171717)",
   );
   // The DM goes to the ID holder, the human — never to the Greed bot.
   assert.equal(setup.dms.length, 1);
   assert.equal(getDmEmbed(setup).title, "Role removed");
-  assert.equal(getOffenseCount(GUILD_ID, ONEUMK_ID), 1);
+  assert.equal(getOffenseCount(GUILD_ID, ID_HOLDER_ID), 1);
   assert.equal(getOffenseCount(GUILD_ID, ONEUMK_NAME_ID), 0);
   assert.equal(getOffenseCount(GUILD_ID, GREED_BOT_ID), 0);
 });

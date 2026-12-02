@@ -4,12 +4,17 @@ import { deflateSync } from "node:zlib";
 import {
   ChatInputCommandInteraction,
   EmbedBuilder,
+  ModalSubmitInteraction,
   PermissionFlagsBits,
   PermissionsBitField,
 } from "discord.js";
 import { ConfigStore, GuildSettings } from "./config-store.js";
-import { ActivityStore } from "./activity.js";
-import { handleFgCommand, parseFgColor } from "./fg-booster.js";
+import { ActivityStore, rangeDates } from "./activity.js";
+import {
+  handleBoardEmotesSubmit,
+  handleFgCommand,
+  parseFgColor,
+} from "./fg-booster.js";
 import { ADMIN_ROLE_IDS } from "./authorization.js";
 
 const GUILD_ID = "111111111111111111";
@@ -113,6 +118,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcCategoryId: null,
     fgVcEnabled: false,
     fgVcLastRotationMs: null,
+    fgBoardEnabled: false,
+    fgBoardChannelId: null,
+    fgBoardMessageIds: { message: null, voice: null },
+    boardEmotesMessages: [],
+    boardEmotesVoice: [],
     fgMains: {},
     ...partial,
   };
@@ -227,6 +237,8 @@ function createGuild(options: {
   rejectEnhancedStyles?: boolean;
   /** Make roles.add reject for these members, like Discord does when the bot's role is too low. */
   failRoleAddMemberIds?: string[];
+  /** Make roles.remove reject for these members, like Discord does when the bot's role is too low. */
+  failRoleRemoveMemberIds?: string[];
   /** Make member.send reject for these members, like closed DMs. */
   failSendMemberIds?: string[];
   /** Make guild.members.fetch throw this error for a member, like a Discord API failure. */
@@ -237,8 +249,14 @@ function createGuild(options: {
    * are the same ("Alex" / "Sam" / "Owner").
    */
   memberDisplayNames?: Record<string, string>;
-  /** Channels the guild has, for the boards' top-channel lines. */
-  channels?: Array<{ id: string; name: string }>;
+  /** Channels the guild has, for the boards' top-channel lines. Extra fields (send/messages) are kept, so board tests can pass a postable channel stub. */
+  channels?: Array<{
+    id: string;
+    name: string;
+    send?: unknown;
+    messages?: unknown;
+    isTextBased?: () => boolean;
+  }>;
   /**
    * A member's account creation / server join dates (Statbot's
    * Created On / Joined On). Defaults: created 2020-10-07, joined
@@ -332,6 +350,9 @@ function createGuild(options: {
             addedByMember.get(memberId)!.push(role.id);
           },
           remove: async (role: MockRole) => {
+            if ((options.failRoleRemoveMemberIds ?? []).includes(memberId)) {
+              throw new Error("Missing Permissions");
+            }
             held.delete(role.id);
           },
         },
@@ -357,7 +378,7 @@ function createGuild(options: {
       cache: new Map(
         (options.channels ?? []).map((channel) => [
           channel.id,
-          { id: channel.id, name: channel.name },
+          { ...channel },
         ]),
       ),
     },
@@ -401,6 +422,10 @@ function createInteraction(options: {
   roleId?: string;
   memberId?: string;
   strings?: Record<string, string>;
+  /** Channel options, by name — e.g. { channel: "#leaderboards" id }. */
+  channels?: Record<string, string>;
+  /** Channel the interaction happened in (board setup's fallback). */
+  channelId?: string;
   /**
    * Real PermissionsBitField to use as memberPermissions, instead of
    * the literal-bit mock. Use a real expanded bitfield
@@ -414,6 +439,8 @@ function createInteraction(options: {
   // makes on a real slash interaction (no error reply).
   const defers: Array<{ ephemeral?: boolean }> = [];
   const deletes: number[] = [];
+  // Modals the handler showed (only /fg board emotes opens one).
+  const shownModals: Array<{ toJSON: () => unknown }> = [];
   // /fg share defers first on slash, then sends the offer by editing
   // the deferred reply; errors after the defer go out as ephemeral
   // follow-ups instead of replies.
@@ -436,6 +463,7 @@ function createInteraction(options: {
   const interaction = {
     commandName: "fg",
     guildId: GUILD_ID,
+    channelId: options.channelId ?? null,
     user: { id: options.userId ?? MEMBER_ID, username: "Alex" },
     memberPermissions:
       options.memberPermissionsOverride ?? {
@@ -452,6 +480,10 @@ function createInteraction(options: {
         options.roleId ? { id: options.roleId } : null,
       getUser: (_name: string, _required?: boolean) =>
         options.memberId ? { id: options.memberId } : null,
+      getChannel: (name: string, _required?: boolean) => {
+        const id = options.channels?.[name];
+        return id ? { id } : null;
+      },
       getString: (name: string, _required?: boolean) =>
         options.strings?.[name] ?? null,
     },
@@ -470,6 +502,9 @@ function createInteraction(options: {
     deleteReply: async () => {
       deletes.push(1);
     },
+    showModal: async (modal: { toJSON: () => unknown }) => {
+      shownModals.push(modal);
+    },
     // Share offers and the remove confirmation call fetchReply() to
     // start a button collector. The fake collector records its handlers
     // so tests can fire button presses and timeouts at will.
@@ -481,7 +516,7 @@ function createInteraction(options: {
       createMessageComponentCollector: () => collector,
     }),
   } as unknown as ChatInputCommandInteraction;
-  return { interaction, replies, collector, offerEdits, defers, deletes, editReplies, followUps };
+  return { interaction, replies, collector, offerEdits, defers, deletes, editReplies, followUps, shownModals };
 }
 
 function withGuild(
@@ -3107,6 +3142,452 @@ test("/fg drop by the FG owner points at /fg remove", async () => {
   );
 });
 
+test("/fg kick removes a holder, replies one line, DMs them, and keeps their auth", async () => {
+  const config = createStore(
+    makeSettings({
+      allowedUserIds: [MEMBER_ID],
+      fgBaseRoleId: BASE_ROLE_ID,
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+      fgRoleSharers: { [FG_ROLE_ID]: [OTHER_ID] },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [
+      makeRole(BASE_ROLE_ID, "FG Base", 10),
+      makeRole(FG_ROLE_ID, "My FG", 9),
+    ],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(replies[0].ephemeral, true);
+  assert.equal(replyTextOf(replies[0]), "Sam no longer has My FG.");
+  assert.equal(
+    (getMember(OTHER_ID)!.roles as { cache: { has: (id: string) => boolean } }).cache.has(FG_ROLE_ID),
+    false,
+  );
+  // The kicked member hears about it in one line: who removed them,
+  // and from which role. No ping anywhere in the DM.
+  const dms = (getMember(OTHER_ID) as { sentDMs: Reply[] }).sentDMs;
+  assert.equal(dms.length, 1);
+  assert.equal(
+    replyTextOf(dms[0]),
+    "Alex removed you from the FG role My FG.",
+  );
+  assert.deepEqual(dms[0].allowedMentions, { parse: [] });
+  // Kick removes the ROLE only: Sam can still share the role.
+  assert.deepEqual(config.getSettings().fgRoleSharers, {
+    [FG_ROLE_ID]: [OTHER_ID],
+  });
+});
+
+test("/fg kick works for an authorised sharer who does not own the role", async () => {
+  const thirdId = "400000000000000001";
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID },
+      fgRoleSharers: { [FG_ROLE_ID]: [MEMBER_ID] },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "Sam FG", 9)],
+    memberRoleIds: {
+      [MEMBER_ID]: [FG_ROLE_ID],
+      [OTHER_ID]: [FG_ROLE_ID],
+      [thirdId]: [FG_ROLE_ID],
+    },
+    memberDisplayNames: { [thirdId]: "Rae" },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: thirdId,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(replyTextOf(replies[0]), "Rae no longer has Sam FG.");
+  assert.equal(
+    (getMember(thirdId)!.roles as { cache: { has: (id: string) => boolean } }).cache.has(FG_ROLE_ID),
+    false,
+  );
+});
+
+test("/fg kick by a member who neither owns nor is authed for a role errors", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "Sam FG", 9)],
+    memberRoleIds: { [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /aren't authorised to kick anyone/i);
+  assert.equal(
+    (getMember(OTHER_ID)!.roles as { cache: { has: (id: string) => boolean } }).cache.has(FG_ROLE_ID),
+    true,
+  );
+});
+
+test("/fg kick by a staff admin who neither owns nor is authed for the role is refused", async () => {
+  // Kick is stricter than share/auth: the server owner and staff
+  // admins are NOT admitted — kicking someone out of a crew is that
+  // crew's business, not a server-admin power. A handler that reused
+  // resolveShareRole would let this admin kick; this test pins the
+  // exclusion.
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "Sam FG", 9)],
+    memberRoleIds: {
+      [MEMBER_ID]: [ADMIN_ROLE_IDS[0]],
+      [OTHER_ID]: [FG_ROLE_ID],
+    },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /aren't authorised to kick anyone/i);
+  assert.equal(
+    (getMember(OTHER_ID)!.roles as { cache: { has: (id: string) => boolean } }).cache.has(FG_ROLE_ID),
+    true,
+  );
+});
+
+test("/fg kick cannot kick the FG role owner", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID },
+      fgRoleSharers: { [FG_ROLE_ID]: [MEMBER_ID] },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "Sam FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /can't kick the FG role owner/i);
+  assert.equal(
+    (getMember(OTHER_ID)!.roles as { cache: { has: (id: string) => boolean } }).cache.has(FG_ROLE_ID),
+    true,
+  );
+});
+
+test("/fg kick yourself points at /fg drop", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID },
+      fgRoleSharers: { [FG_ROLE_ID]: [MEMBER_ID] },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { guild, getMember } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "Sam FG", 9)],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: MEMBER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /Use \/fg drop to give back your own role/i);
+  assert.equal(
+    (getMember(MEMBER_ID)!.roles as { cache: { has: (id: string) => boolean } }).cache.has(FG_ROLE_ID),
+    true,
+  );
+});
+
+test("/fg kick a member who doesn't hold the role errors", async () => {
+  const config = createStore(fgOwnedSettings());
+  const { guild } = createGuild({
+    roles: [
+      makeRole(BASE_ROLE_ID, "FG Base", 10),
+      makeRole(FG_ROLE_ID, "My FG", 9),
+    ],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID] },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /Sam doesn't have My FG/i);
+});
+
+test("/fg kick when the role can't be removed errors and changes nothing", async () => {
+  const config = createStore(fgOwnedSettings());
+  const { guild, getMember } = createGuild({
+    roles: [
+      makeRole(BASE_ROLE_ID, "FG Base", 10),
+      makeRole(FG_ROLE_ID, "My FG", 9),
+    ],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+    failRoleRemoveMemberIds: [OTHER_ID],
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.match(replyTextOf(replies[0]), /couldn't remove that FG role/i);
+  assert.equal(
+    (getMember(OTHER_ID)!.roles as { cache: { has: (id: string) => boolean } }).cache.has(FG_ROLE_ID),
+    true,
+  );
+  assert.equal((getMember(OTHER_ID) as { sentDMs: Reply[] }).sentDMs.length, 0);
+});
+
+test("/fg kick keeps the crew's points", async () => {
+  const config = createStore(fgOwnedSettings());
+  const { guild } = createGuild({
+    roles: [
+      makeRole(BASE_ROLE_ID, "FG Base", 10),
+      makeRole(FG_ROLE_ID, "My FG", 9),
+    ],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  const activity = new ActivityStore(null);
+  const now = Date.now();
+  activity.recordMessage(GUILD_ID, FG_ROLE_ID, OTHER_ID, now, "kick-points-1");
+  const before = activity.getTopCrewsByStat(
+    GUILD_ID,
+    [FG_ROLE_ID],
+    10,
+    rangeDates(now, 1),
+    "messages",
+  );
+  assert.equal(before[0]?.messages, 1);
+
+  const { interaction } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+
+  // Past activity is never rewritten: the crew keeps the point.
+  const after = activity.getTopCrewsByStat(
+    GUILD_ID,
+    [FG_ROLE_ID],
+    10,
+    rangeDates(now, 1),
+    "messages",
+  );
+  assert.equal(after[0]?.messages, 1);
+});
+
+test("/fg kick repairs the kicked member's main to the next role they hold", async () => {
+  const config = createStore(
+    makeSettings({
+      allowedUserIds: [MEMBER_ID],
+      fgBaseRoleId: BASE_ROLE_ID,
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID, [EXISTING_ROLE_ID]: OTHER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+        [EXISTING_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+      fgMains: { [OTHER_ID]: FG_ROLE_ID },
+    }),
+  );
+  const { guild } = createGuild({
+    roles: [
+      makeRole(BASE_ROLE_ID, "FG Base", 10),
+      makeRole(FG_ROLE_ID, "My FG", 9),
+      makeRole(EXISTING_ROLE_ID, "Sam FG", 8),
+    ],
+    memberRoleIds: {
+      [MEMBER_ID]: [FG_ROLE_ID],
+      [OTHER_ID]: [FG_ROLE_ID, EXISTING_ROLE_ID],
+    },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(replyTextOf(replies[0]), "Sam no longer has My FG.");
+  assert.equal(config.getSettings().fgMains[OTHER_ID], EXISTING_ROLE_ID);
+});
+
+test("/fg kick clears the kicked member's main when they hold nothing after", async () => {
+  const config = createStore(
+    makeSettings({
+      allowedUserIds: [MEMBER_ID],
+      fgBaseRoleId: BASE_ROLE_ID,
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+      fgMains: { [OTHER_ID]: FG_ROLE_ID },
+    }),
+  );
+  const { guild } = createGuild({
+    roles: [
+      makeRole(BASE_ROLE_ID, "FG Base", 10),
+      makeRole(FG_ROLE_ID, "My FG", 9),
+    ],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  const { interaction } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(config.getSettings().fgMains[OTHER_ID], undefined);
+});
+
+test("/fg kick still happens when the kicked member's DMs are closed", async () => {
+  const config = createStore(fgOwnedSettings());
+  const { guild, getMember } = createGuild({
+    roles: [
+      makeRole(BASE_ROLE_ID, "FG Base", 10),
+      makeRole(FG_ROLE_ID, "My FG", 9),
+    ],
+    memberRoleIds: { [MEMBER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+    failSendMemberIds: [OTHER_ID],
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  assert.equal(replyTextOf(replies[0]), "Sam no longer has My FG.");
+  assert.equal(
+    (getMember(OTHER_ID)!.roles as { cache: { has: (id: string) => boolean } }).cache.has(FG_ROLE_ID),
+    false,
+  );
+  assert.equal((getMember(OTHER_ID) as { sentDMs: Reply[] }).sentDMs.length, 0);
+});
+
+test("/fg kick errors when the caller can kick from more than one FG role", async () => {
+  const secondRoleId = "888888888888888888";
+  const config = createStore(
+    makeSettings({
+      allowedUserIds: [MEMBER_ID],
+      fgRoleOwners: { [FG_ROLE_ID]: OTHER_ID, [secondRoleId]: OTHER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+        [secondRoleId]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const { guild } = createGuild({
+    roles: [
+      makeRole(FG_ROLE_ID, "Sam FG", 9),
+      makeRole(secondRoleId, "Sam FG 2", 8),
+    ],
+    memberRoleIds: { [OTHER_ID]: [FG_ROLE_ID, secondRoleId] },
+  });
+  const { interaction, replies } = createInteraction({
+    action: "kick",
+    memberId: OTHER_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store);
+
+  // A whitelisted member is an authorised sharer for every role, so
+  // the bot can't pick one — it names both and does nothing.
+  assert.match(replyTextOf(replies[0]), /can kick from more than one FG role/i);
+  assert.match(replyTextOf(replies[0]), /<@&555555555555555555>/);
+  assert.match(replyTextOf(replies[0]), /<@&888888888888888888>/);
+});
+
 test("/fg members lists members with the owner first, plain names, no mentions", async () => {
   const config = createStore(
     makeSettings({
@@ -4276,7 +4757,70 @@ function embedFooterOf(reply: Reply): string {
   return embed?.footer?.text ?? "";
 }
 
-test("/fg top shows the 14-day top-3 lists and the all-time top-10 drill-down", async () => {
+/** One board embed from a reply: title, description, footer. */
+function boardEmbedOf(reply: Reply, index: number): {
+  title?: string;
+  description?: string;
+  footer?: { text?: string };
+} {
+  return (reply.embeds?.[index]?.toJSON() as
+    | { title?: string; description?: string; footer?: { text?: string } }
+    | undefined) ?? {};
+}
+
+/** A postable text channel stub for /fg board setup tests. */
+interface BoardPostedMessage {
+  id: string;
+  embeds: unknown;
+  deleted: boolean;
+  edits: Array<Record<string, unknown>>;
+  edit: (options: Record<string, unknown>) => Promise<BoardPostedMessage>;
+  delete: () => Promise<void>;
+}
+
+function makePostableChannel(id: string, name: string) {
+  const posted: BoardPostedMessage[] = [];
+  const byId = new Map<string, BoardPostedMessage>();
+  let nextId = 1;
+  const channel = {
+    id,
+    name,
+    isTextBased: () => true,
+    send: async (options: Record<string, unknown>) => {
+      const message: BoardPostedMessage = {
+        id: `9000000000000000${nextId++}`,
+        embeds: options.embeds,
+        deleted: false,
+        edits: [],
+        edit: async (editOptions: Record<string, unknown>) => {
+          message.edits.push(editOptions);
+          return message;
+        },
+        delete: async () => {
+          message.deleted = true;
+        },
+      };
+      byId.set(message.id, message);
+      posted.push(message);
+      return message;
+    },
+    messages: {
+      fetch: async (messageId: string) => {
+        const message = byId.get(messageId);
+        if (!message || message.deleted) {
+          throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+        }
+        return message;
+      },
+    },
+  };
+  return { channel, posted, byId };
+}
+
+const BOARD_CHANNEL_ID = "141414141414141414";
+const BOARD_CHANNEL_B_ID = "151515151515151515";
+
+test("/fg top shows Bleed-style daily boards: badges, bold counts, role mentions, reset footer", async () => {
   const roleIds = Array.from({ length: 12 }, (_, i) => `6000000000000000${String(i).padStart(2, "0")}`);
   const fgRoles: GuildSettings["fgRoles"] = {};
   const fgRoleOwners: Record<string, string> = {};
@@ -4286,13 +4830,7 @@ test("/fg top shows the 14-day top-3 lists and the all-time top-10 drill-down", 
     return makeRole(roleId, `Crew ${i}`, 9);
   });
   const config = createStore(makeSettings({ fgRoles, fgRoleOwners }));
-  const { guild } = createGuild({
-    roles,
-    channels: [
-      { id: BOARD_TEXT_CHANNEL_ID, name: "general" },
-      { id: BOARD_VC_CHANNEL_ID, name: "lounge" },
-    ],
-  });
+  const { guild } = createGuild({ roles });
   const activity = new ActivityStore(null);
   const now = NOON_TODAY;
   for (let i = 0; i < 12; i++) {
@@ -4300,7 +4838,7 @@ test("/fg top shows the 14-day top-3 lists and the all-time top-10 drill-down", 
       activity.recordMessage(GUILD_ID, roleIds[i], MEMBER_ID, now, `top-${i}-${m}`, BOARD_TEXT_CHANNEL_ID);
     }
     if (i % 2 === 0) {
-      activity.creditVc(GUILD_ID, roleIds[i], MEMBER_ID, now, now + 60_000, BOARD_VC_CHANNEL_ID);
+      activity.creditVc(GUILD_ID, roleIds[i], MEMBER_ID, now, now + 3_600_000, BOARD_VC_CHANNEL_ID);
     }
   }
   const { interaction, replies } = createInteraction({ action: "top" });
@@ -4308,35 +4846,194 @@ test("/fg top shows the 14-day top-3 lists and the all-time top-10 drill-down", 
 
   assert.equal(replies.length, 1);
   assert.equal(replies[0].ephemeral, true);
-  assert.equal(embedTitleOf(replies[0]), "Top FG roles");
-  assert.equal(embedFooterOf(replies[0]), "Server Lookback: Last 14 days");
-  const fields = embedFieldsOf(replies[0]);
-  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
-  // Messages in the last 14 days: Crew 11 (11), Crew 10 (10), Crew 9 (9).
-  assert.equal(
-    value("Top Message Crews"),
-    "1. Crew 11 — 11 messages\n2. Crew 10 — 10 messages\n3. Crew 9 — 9 messages",
-  );
-  // Voice in the last 14 days: even crews have 1 min each; ties break on messages.
-  assert.equal(
-    value("Top Voice Crews"),
-    "1. Crew 10 — 0.02 hours\n2. Crew 8 — 0.02 hours\n3. Crew 6 — 0.02 hours",
-  );
-  // All 66 messages went to #general; all 6 VC minutes to lounge.
-  assert.equal(
-    value("Top Message Channels"),
-    `1. <#${BOARD_TEXT_CHANNEL_ID}> — 66 messages`,
-  );
-  assert.equal(value("Top Voice Channels"), "1. lounge — 0.10 hours");
-  // The drill-down is all-time: Crew 10 leads (12 pts), Crew 11 next (11).
-  const top10 = value("Top 10 crews — all time").split("\n");
-  assert.equal(top10.length, 10);
-  assert.match(top10[0], /^1\. Crew 10 — 12 pts \(10 messages, 1 min in VC\)$/);
-  assert.match(top10[1], /^2\. Crew 11 — 11 pts \(11 messages, 0 min in VC\)$/);
-  assert.doesNotMatch(JSON.stringify(fields), /<@/);
+  assert.deepEqual(replies[0].allowedMentions, { parse: [] });
+  assert.equal(replies[0].embeds?.length, 2);
+  // No Statbot leftovers anywhere in the reply.
+  assert.doesNotMatch(JSON.stringify(replies[0]), /Top FG roles|Server Lookback|all time|Top Message Crews/);
+
+  const messageBoard = boardEmbedOf(replies[0], 0);
+  assert.equal(messageBoard.title, "Daily Message Leaderboard");
+  assert.match(messageBoard.footer?.text ?? "", /^Reset <t:\d+:R>$/);
+  const messageRows = (messageBoard.description ?? "").split("\n");
+  // Divider under the title, then the top 10 crews by messages today.
+  assert.equal(messageRows[0], "─".repeat(24));
+  assert.equal(messageRows.length, 11);
+  assert.equal(messageRows[1], `🥇 <@&${roleIds[11]}> - **11** messages`);
+  assert.equal(messageRows[2], `🥈 <@&${roleIds[10]}> - **10** messages`);
+  assert.equal(messageRows[3], `🥉 <@&${roleIds[9]}> - **9** messages`);
+  assert.equal(messageRows[4], `4️⃣ <@&${roleIds[8]}> - **8** messages`);
+  assert.equal(messageRows[10], `🔟 <@&${roleIds[2]}> - **2** messages`);
+
+  const voiceBoard = boardEmbedOf(replies[0], 1);
+  assert.equal(voiceBoard.title, "Daily Voice Leaderboard");
+  assert.match(voiceBoard.footer?.text ?? "", /^Reset <t:\d+:R>$/);
+  const voiceRows = (voiceBoard.description ?? "").split("\n");
+  assert.equal(voiceRows[0], "─".repeat(24));
+  // Even crews have 1 hour each; ties break on messages.
+  assert.equal(voiceRows.length, 7);
+  assert.equal(voiceRows[1], `🥇 <@&${roleIds[10]}> - **1.0** hours`);
+  assert.equal(voiceRows[2], `🥈 <@&${roleIds[8]}> - **1.0** hours`);
+  assert.equal(voiceRows[3], `🥉 <@&${roleIds[6]}> - **1.0** hours`);
+  assert.equal(voiceRows[6], `6️⃣ <@&${roleIds[0]}> - **1.0** hours`);
 });
 
-test("/fg top shows 'No activity yet.' for the voice lists when only messages exist", async () => {
+test("/fg top type filters to one board", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild } = createGuild({ roles: [makeRole(FG_ROLE_ID, "My FG", 9)] });
+  const activity = new ActivityStore(null);
+  activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, "top-type-1", BOARD_TEXT_CHANNEL_ID);
+
+  const messages = createInteraction({ action: "top", strings: { type: "messages" } });
+  await handleFgCommand(withGuild(guild, messages.interaction), config.store, activity);
+  assert.equal(messages.replies[0].embeds?.length, 1);
+  assert.equal(boardEmbedOf(messages.replies[0], 0).title, "Daily Message Leaderboard");
+
+  const voice = createInteraction({ action: "top", strings: { type: "voice" } });
+  await handleFgCommand(withGuild(guild, voice.interaction), config.store, activity);
+  assert.equal(voice.replies[0].embeds?.length, 1);
+  assert.equal(boardEmbedOf(voice.replies[0], 0).title, "Daily Voice Leaderboard");
+  assert.equal(boardEmbedOf(voice.replies[0], 0).description, "No activity yet.");
+});
+
+test("/fg top timeframe windows exclude old activity", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild } = createGuild({ roles: [makeRole(FG_ROLE_ID, "My FG", 9)] });
+  const activity = new ActivityStore(null);
+  const now = NOON_TODAY;
+  for (let i = 0; i < 5; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `top-tf-today-${i}`, BOARD_TEXT_CHANNEL_ID);
+  }
+  // 40 days ago is outside every window: past the Monday of this
+  // week, and past the 1st of this month (no month has 40 days).
+  for (let i = 0; i < 7; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now - 40 * DAY_MS, `top-tf-old-${i}`, BOARD_TEXT_CHANNEL_ID);
+  }
+  for (const timeframe of ["daily", "weekly", "monthly"] as const) {
+    const { interaction, replies } = createInteraction({
+      action: "top",
+      strings: { timeframe },
+    });
+    await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+    const title = `${timeframe === "daily" ? "Daily" : timeframe === "weekly" ? "Weekly" : "Monthly"} Message Leaderboard`;
+    assert.equal(boardEmbedOf(replies[0], 0).title, title);
+    assert.match(
+      boardEmbedOf(replies[0], 0).description ?? "",
+      new RegExp(`^─{24}\n🥇 <@&${FG_ROLE_ID}> - \\*\\*5\\*\\* messages$`),
+    );
+  }
+});
+
+test("/fg top counts use commas and voice hours use one decimal", async () => {
+  const roleB = "600000000000000099";
+  const config = createStore(
+    makeSettings({
+      fgRoles: {
+        [FG_ROLE_ID]: fgRoleAccess(),
+        [roleB]: fgRoleAccess(),
+      },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID, [roleB]: MEMBER_ID },
+    }),
+  );
+  const { guild } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "Crew A", 9), makeRole(roleB, "Crew B", 9)],
+  });
+  const activity = new ActivityStore(null);
+  for (let i = 0; i < 1510; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, `top-comma-${i}`, BOARD_TEXT_CHANNEL_ID);
+  }
+  activity.creditVc(GUILD_ID, roleB, MEMBER_ID, NOON_TODAY, NOON_TODAY + 5_400_000, BOARD_VC_CHANNEL_ID);
+  const { interaction, replies } = createInteraction({ action: "top" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  assert.match(
+    boardEmbedOf(replies[0], 0).description ?? "",
+    new RegExp(`🥇 <@&${FG_ROLE_ID}> - \\*\\*1,510\\*\\* messages`),
+  );
+  assert.match(
+    boardEmbedOf(replies[0], 1).description ?? "",
+    new RegExp(`🥇 <@&${roleB}> - \\*\\*1\\.5\\*\\* hours`),
+  );
+});
+
+test("/fg top with no activity shows 'No activity yet.' on both boards", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+    }),
+  );
+  const { guild } = createGuild({ roles: [makeRole(FG_ROLE_ID, "My FG", 9)] });
+  const activity = new ActivityStore(null);
+  const { interaction, replies } = createInteraction({ action: "top" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  assert.equal(replies.length, 1);
+  assert.equal(boardEmbedOf(replies[0], 0).title, "Daily Message Leaderboard");
+  assert.equal(boardEmbedOf(replies[0], 0).description, "No activity yet.");
+  assert.equal(boardEmbedOf(replies[0], 1).title, "Daily Voice Leaderboard");
+  assert.equal(boardEmbedOf(replies[0], 1).description, "No activity yet.");
+});
+
+test("/fg top renders custom rank emotes when set, defaults otherwise", async () => {
+  const roleB = "600000000000000099";
+  const roleC = "600000000000000098";
+  const config = createStore(
+    makeSettings({
+      fgRoles: {
+        [FG_ROLE_ID]: fgRoleAccess(),
+        [roleB]: fgRoleAccess(),
+        [roleC]: fgRoleAccess(),
+      },
+      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID, [roleB]: MEMBER_ID, [roleC]: MEMBER_ID },
+      // Messages: custom 1st + 2nd, blank 3rd = default. Voice: no
+      // custom emotes at all — the two lists are independent.
+      boardEmotesMessages: ["<:gold:111111111111111111>", "🔥", ""],
+      boardEmotesVoice: [],
+    }),
+  );
+  const { guild } = createGuild({
+    roles: [
+      makeRole(FG_ROLE_ID, "Crew A", 9),
+      makeRole(roleB, "Crew B", 9),
+      makeRole(roleC, "Crew C", 9),
+    ],
+  });
+  const activity = new ActivityStore(null);
+  for (let i = 0; i < 3; i++) {
+    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, `top-emote-a-${i}`, BOARD_TEXT_CHANNEL_ID);
+  }
+  for (let i = 0; i < 2; i++) {
+    activity.recordMessage(GUILD_ID, roleB, MEMBER_ID, NOON_TODAY, `top-emote-b-${i}`, BOARD_TEXT_CHANNEL_ID);
+  }
+  activity.recordMessage(GUILD_ID, roleC, MEMBER_ID, NOON_TODAY, "top-emote-c-0", BOARD_TEXT_CHANNEL_ID);
+  activity.creditVc(GUILD_ID, FG_ROLE_ID, MEMBER_ID, NOON_TODAY, NOON_TODAY + 1_800_000, BOARD_VC_CHANNEL_ID);
+  activity.creditVc(GUILD_ID, roleB, MEMBER_ID, NOON_TODAY, NOON_TODAY + 1_200_000, BOARD_VC_CHANNEL_ID);
+  activity.creditVc(GUILD_ID, roleC, MEMBER_ID, NOON_TODAY, NOON_TODAY + 600_000, BOARD_VC_CHANNEL_ID);
+  const { interaction, replies } = createInteraction({ action: "top" });
+  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
+  const messageRows = (boardEmbedOf(replies[0], 0).description ?? "").split("\n");
+  assert.equal(messageRows[1], `<:gold:111111111111111111> <@&${FG_ROLE_ID}> - **3** messages`);
+  assert.equal(messageRows[2], `🔥 <@&${roleB}> - **2** messages`);
+  assert.equal(messageRows[3], `🥉 <@&${roleC}> - **1** messages`);
+  const voiceRows = (boardEmbedOf(replies[0], 1).description ?? "").split("\n");
+  assert.equal(voiceRows[1], `🥇 <@&${FG_ROLE_ID}> - **0.5** hours`);
+  assert.equal(voiceRows[2], `🥈 <@&${roleB}> - **0.3** hours`);
+  assert.equal(voiceRows[3], `🥉 <@&${roleC}> - **0.2** hours`);
+});
+
+// /fg board setup / off (slash)
+// ---------------------------------------------------------------------------
+
+test("/fg board setup posts both boards, stores their ids, and confirms", async () => {
+  const { channel, posted } = makePostableChannel(BOARD_CHANNEL_ID, "leaderboards");
   const config = createStore(
     makeSettings({
       fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
@@ -4344,60 +5041,302 @@ test("/fg top shows 'No activity yet.' for the voice lists when only messages ex
     }),
   );
   const { guild } = createGuild({
+    memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] },
     roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
-    channels: [{ id: BOARD_TEXT_CHANNEL_ID, name: "general" }],
+    channels: [channel as never],
+  });
+  const { interaction, defers, editReplies } = createInteraction({
+    group: "board",
+    action: "setup",
+    isAdmin: true,
+    channels: { channel: BOARD_CHANNEL_ID },
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
+  assert.equal(defers.length, 1);
+  assert.equal(posted.length, 2);
+  assert.equal(editReplies.length, 1);
+  assert.match(replyTextOf(editReplies[0]), new RegExp(`leaderboards posted in <#${BOARD_CHANNEL_ID}>`));
+  const settings = config.getSettings();
+  assert.equal(settings.fgBoardEnabled, true);
+  assert.equal(settings.fgBoardChannelId, BOARD_CHANNEL_ID);
+  assert.equal(settings.fgBoardMessageIds.message, posted[0].id);
+  assert.equal(settings.fgBoardMessageIds.voice, posted[1].id);
+  // The posted messages are the daily boards, in order.
+  assert.equal((posted[0].embeds as EmbedBuilder[])[0].toJSON().title, "Daily Message Leaderboard");
+  assert.equal((posted[1].embeds as EmbedBuilder[])[0].toJSON().title, "Daily Voice Leaderboard");
+});
+
+test("/fg board setup with no channel posts in the current channel", async () => {
+  const { channel, posted } = makePostableChannel(BOARD_CHANNEL_ID, "leaderboards");
+  const config = createStore(makeSettings());
+  const { guild } = createGuild({
+    memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] },
+    channels: [channel as never],
+  });
+  const { interaction, editReplies } = createInteraction({
+    group: "board",
+    action: "setup",
+    isAdmin: true,
+    channelId: BOARD_CHANNEL_ID,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
+  assert.equal(posted.length, 2);
+  assert.equal(config.getSettings().fgBoardChannelId, BOARD_CHANNEL_ID);
+  assert.match(replyTextOf(editReplies[0]), /leaderboards posted/);
+});
+
+test("/fg board setup in another channel moves the boards", async () => {
+  const first = makePostableChannel(BOARD_CHANNEL_ID, "leaderboards");
+  const second = makePostableChannel(BOARD_CHANNEL_B_ID, "boards-2");
+  const config = createStore(makeSettings());
+  const { guild } = createGuild({
+    memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] },
+    channels: [first.channel as never, second.channel as never],
   });
   const activity = new ActivityStore(null);
-  const now = NOON_TODAY;
-  for (let i = 0; i < 5; i++) {
-    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `top-msg-${i}`, BOARD_TEXT_CHANNEL_ID);
-  }
-  const { interaction, replies } = createInteraction({ action: "top" });
-  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
-  const fields = embedFieldsOf(replies[0]);
-  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
-  assert.equal(value("Top Message Crews"), "1. My FG — 5 messages");
-  assert.equal(value("Top Voice Crews"), "No activity yet.");
-  assert.equal(
-    value("Top Message Channels"),
-    `1. <#${BOARD_TEXT_CHANNEL_ID}> — 5 messages`,
-  );
-  assert.equal(value("Top Voice Channels"), "No activity yet.");
-  assert.match(value("Top 10 crews — all time"), /^1\. My FG — 5 pts/);
+  const setupA = createInteraction({
+    group: "board",
+    action: "setup",
+    isAdmin: true,
+    channels: { channel: BOARD_CHANNEL_ID },
+  });
+  await handleFgCommand(withGuild(guild, setupA.interaction), config.store, activity);
+  assert.equal(first.posted.length, 2);
+  const setupB = createInteraction({
+    group: "board",
+    action: "setup",
+    isAdmin: true,
+    channels: { channel: BOARD_CHANNEL_B_ID },
+  });
+  await handleFgCommand(withGuild(guild, setupB.interaction), config.store, activity);
+  assert.equal(second.posted.length, 2);
+  assert.equal(first.posted.every((message) => message.deleted), true);
+  assert.equal(config.getSettings().fgBoardChannelId, BOARD_CHANNEL_B_ID);
+  assert.equal(config.getSettings().fgBoardMessageIds.message, second.posted[0].id);
 });
 
-test("/fg top falls back to the raw channel id when the channel is gone", async () => {
+test("/fg board off stops the refresh and leaves the posted boards in place", async () => {
+  const { channel, posted } = makePostableChannel(BOARD_CHANNEL_ID, "leaderboards");
   const config = createStore(
     makeSettings({
-      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
-      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+      fgBoardEnabled: true,
+      fgBoardChannelId: BOARD_CHANNEL_ID,
+      fgBoardMessageIds: { message: "900000000000000001", voice: "900000000000000002" },
     }),
   );
-  const { guild } = createGuild({ roles: [makeRole(FG_ROLE_ID, "My FG", 9)] });
-  const activity = new ActivityStore(null);
-  const now = NOON_TODAY;
-  for (let i = 0; i < 5; i++) {
-    activity.recordMessage(GUILD_ID, FG_ROLE_ID, MEMBER_ID, now, `top-gone-${i}`, "999999999999999999");
-  }
-  const { interaction, replies } = createInteraction({ action: "top" });
-  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
-  const fields = embedFieldsOf(replies[0]);
-  const value = (name: string) => fields.find((field) => field.name === name)?.value ?? "";
-  assert.equal(value("Top Message Channels"), "1. #999999999999999999 — 5 messages");
+  const { guild } = createGuild({
+    memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] },
+    channels: [channel as never],
+  });
+  const { interaction, editReplies } = createInteraction({
+    group: "board",
+    action: "off",
+    isAdmin: true,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
+  assert.equal(config.getSettings().fgBoardEnabled, false);
+  assert.equal(posted.length, 0);
+  assert.match(replyTextOf(editReplies[0]), /leaderboards are off.*left in place/);
 });
 
-test("/fg top with no activity says so instead of showing an empty board", async () => {
+test("/fg board setup by a non-admin is silently ignored", async () => {
+  const { channel, posted } = makePostableChannel(BOARD_CHANNEL_ID, "leaderboards");
+  const config = createStore(makeSettings());
+  const { guild } = createGuild({
+    roles: [makeRole(FG_ROLE_ID, "My FG", 9)],
+    channels: [channel as never],
+  });
+  const { interaction, replies, defers, deletes } = createInteraction({
+    group: "board",
+    action: "setup",
+    canManageServer: false,
+    channels: { channel: BOARD_CHANNEL_ID },
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
+  assert.equal(posted.length, 0);
+  assert.equal(replies.length, 0);
+  assert.equal(defers.length, 1);
+  assert.equal(deletes.length, 1);
+  assert.equal(config.getSettings().fgBoardEnabled, false);
+});
+
+// /fg board emotes (slash modal + submit)
+// ---------------------------------------------------------------------------
+
+function makeModalSubmit(
+  customId: string,
+  value: string,
+  guild: unknown,
+) {
+  const replies: Reply[] = [];
+  const interaction = {
+    customId,
+    guild,
+    fields: { getTextInputValue: (_id: string) => value },
+    reply: async (reply: Reply) => {
+      replies.push(reply);
+    },
+    replied: false,
+    deferred: false,
+  } as unknown as ModalSubmitInteraction;
+  return { interaction, replies };
+}
+
+test("/fg board emotes opens the modal, prefilled with the current emotes", async () => {
   const config = createStore(
     makeSettings({
-      fgRoles: { [FG_ROLE_ID]: fgRoleAccess() },
-      fgRoleOwners: { [FG_ROLE_ID]: MEMBER_ID },
+      boardEmotesMessages: ["<:gold:111111111111111111>", "🔥"],
     }),
   );
-  const { guild } = createGuild({ roles: [makeRole(FG_ROLE_ID, "My FG", 9)] });
-  const activity = new ActivityStore(null);
-  const { interaction, replies } = createInteraction({ action: "top" });
-  await handleFgCommand(withGuild(guild, interaction), config.store, activity);
-  assert.match(replyTextOf(replies[0]), /No FG activity yet/i);
+  const { guild } = createGuild({ memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] } });
+  const { interaction, shownModals } = createInteraction({
+    group: "board",
+    action: "emotes",
+    isAdmin: true,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
+  assert.equal(shownModals.length, 1);
+  const modal = shownModals[0].toJSON() as {
+    custom_id: string;
+    title: string;
+    components: Array<{
+      components: Array<{
+        custom_id: string;
+        label: string;
+        placeholder: string;
+        value?: string;
+        required: boolean;
+      }>;
+    }>;
+  };
+  assert.equal(modal.custom_id, "fg-board-emotes:messages");
+  assert.equal(modal.title, "Message Leaderboard Emotes");
+  const input = modal.components[0].components[0];
+  assert.equal(input.custom_id, "fg-board-emotes-input");
+  assert.equal(input.value, "<:gold:111111111111111111>\n🔥");
+  assert.match(input.placeholder, /One emoji per line/);
+  assert.match(input.placeholder, /server Wild is in/);
+  assert.equal(input.required, false);
+});
+
+test("/fg board emotes voice opens the voice modal", async () => {
+  const config = createStore(makeSettings());
+  const { guild } = createGuild({ memberRoleIds: { [MEMBER_ID]: [ADMIN_ROLE_IDS[0]] } });
+  const { interaction, shownModals } = createInteraction({
+    group: "board",
+    action: "emotes",
+    isAdmin: true,
+    strings: { type: "voice" },
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
+  assert.equal(shownModals.length, 1);
+  const modal = shownModals[0].toJSON() as { custom_id: string; title: string };
+  assert.equal(modal.custom_id, "fg-board-emotes:voice");
+  assert.equal(modal.title, "Voice Leaderboard Emotes");
+});
+
+test("/fg board emotes by a non-admin is silently ignored", async () => {
+  const config = createStore(makeSettings());
+  const { guild } = createGuild({});
+  const { interaction, shownModals, defers, deletes } = createInteraction({
+    group: "board",
+    action: "emotes",
+    canManageServer: false,
+  });
+  await handleFgCommand(withGuild(guild, interaction), config.store, new ActivityStore(null));
+  assert.equal(shownModals.length, 0);
+  assert.equal(defers.length, 1);
+  assert.equal(deletes.length, 1);
+});
+
+test("board emotes submit saves 10 lines, custom and Unicode mixed", async () => {
+  const config = createStore(makeSettings());
+  const { guild } = createGuild({});
+  const value = [
+    "<:one:111111111111111111>",
+    "<a:two:222222222222222222>",
+    "🔥",
+    "",
+    "⭐",
+    "4️⃣",
+    "👑",
+    "💎",
+    "🚀",
+    "🎉",
+  ].join("\n");
+  const { interaction, replies } = makeModalSubmit("fg-board-emotes:messages", value, guild);
+  await handleBoardEmotesSubmit(interaction, config.store);
+  assert.equal(replies.length, 1);
+  assert.match(replyTextOf(replies[0]), /Message leaderboard emotes saved/);
+  assert.deepEqual(config.getSettings().boardEmotesMessages, [
+    "<:one:111111111111111111>",
+    "<a:two:222222222222222222>",
+    "🔥",
+    "",
+    "⭐",
+    "4️⃣",
+    "👑",
+    "💎",
+    "🚀",
+    "🎉",
+  ]);
+  assert.deepEqual(config.getSettings().boardEmotesVoice, []);
+});
+
+test("board emotes submit with fewer lines saves just those; empty resets", async () => {
+  const config = createStore(
+    makeSettings({
+      boardEmotesMessages: ["<:old:111111111111111111>", "🔥"],
+    }),
+  );
+  const { guild } = createGuild({});
+  const short = makeModalSubmit("fg-board-emotes:messages", "⭐\n", guild);
+  await handleBoardEmotesSubmit(short.interaction, config.store);
+  assert.deepEqual(config.getSettings().boardEmotesMessages, ["⭐"]);
+  const reset = makeModalSubmit("fg-board-emotes:messages", "", guild);
+  await handleBoardEmotesSubmit(reset.interaction, config.store);
+  assert.deepEqual(config.getSettings().boardEmotesMessages, []);
+  assert.match(replyTextOf(reset.replies[0]), /reset to the defaults/);
+});
+
+test("board emotes submit with a bad line names the line and saves nothing", async () => {
+  const config = createStore(
+    makeSettings({
+      boardEmotesMessages: ["<:old:111111111111111111>"],
+    }),
+  );
+  const { guild } = createGuild({});
+  const before = config.getSaveCount();
+  const bad = makeModalSubmit("fg-board-emotes:voice", "🔥\nhello\n⭐", guild);
+  await handleBoardEmotesSubmit(bad.interaction, config.store);
+  assert.match(replyTextOf(bad.replies[0]), /Line 2 isn't a single emoji/);
+  assert.match(replyTextOf(bad.replies[0]), /nothing was saved/);
+  assert.equal(config.getSaveCount(), before);
+  assert.deepEqual(config.getSettings().boardEmotesVoice, []);
+  assert.deepEqual(config.getSettings().boardEmotesMessages, ["<:old:111111111111111111>"]);
+});
+
+test("board emotes submit with 11 lines is rejected at line 11", async () => {
+  const config = createStore(makeSettings());
+  const { guild } = createGuild({});
+  const value = Array.from({ length: 11 }, () => "🔥").join("\n");
+  const { interaction, replies } = makeModalSubmit("fg-board-emotes:messages", value, guild);
+  await handleBoardEmotesSubmit(interaction, config.store);
+  assert.match(replyTextOf(replies[0]), /Line 11 isn't a single emoji/);
+  assert.deepEqual(config.getSettings().boardEmotesMessages, []);
+});
+
+test("board emotes submit lists are independent per type", async () => {
+  const config = createStore(
+    makeSettings({
+      boardEmotesVoice: ["🔊"],
+    }),
+  );
+  const { guild } = createGuild({});
+  const { interaction } = makeModalSubmit("fg-board-emotes:messages", "⭐", guild);
+  await handleBoardEmotesSubmit(interaction, config.store);
+  assert.deepEqual(config.getSettings().boardEmotesMessages, ["⭐"]);
+  assert.deepEqual(config.getSettings().boardEmotesVoice, ["🔊"]);
 });
 
 test("/fg me shows your own Statbot-style board with 1d/7d/14d ranges and your ranks", async () => {

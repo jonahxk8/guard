@@ -44,6 +44,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcCategoryId: null,
     fgVcEnabled: false,
     fgVcLastRotationMs: null,
+    fgBoardEnabled: false,
+    fgBoardChannelId: null,
+    fgBoardMessageIds: { message: null, voice: null },
+    boardEmotesMessages: [],
+    boardEmotesVoice: [],
     fgMains: {},
     ...partial,
   };
@@ -388,6 +393,55 @@ test("/whitelist with no target asks for one person or role", async () => {
   assert.match(replyTextOf(interaction.replies[0]), /Pick one person or one role/i);
 });
 
+test("/whitelist refuses the built-in user", async () => {
+  const config = createStore();
+  const interaction = createInteraction({
+    commandName: "whitelist",
+    userId: "763299524789141525",
+  });
+
+  await handleGuardCommand(interaction.interaction, config.store);
+
+  // Nothing saved, nothing added: the access comes from the code.
+  assert.equal(config.getSaveCount(), 0);
+  assert.deepEqual(config.getSettings().allowedUserIds, []);
+  assert.match(replyTextOf(interaction.replies[0]), /already whitelisted \(built in\)/i);
+  assert.match(replyTextOf(interaction.replies[0]), /code change/i);
+});
+
+test("/whitelist refuses the built-in role", async () => {
+  const config = createStore();
+  const interaction = createInteraction({
+    commandName: "whitelist",
+    roleId: "1574497192390033438",
+  });
+
+  await handleGuardCommand(interaction.interaction, config.store);
+
+  assert.equal(config.getSaveCount(), 0);
+  assert.deepEqual(config.getSettings().allowedRoleIds, []);
+  assert.match(replyTextOf(interaction.replies[0]), /already whitelisted \(built in\)/i);
+  assert.match(replyTextOf(interaction.replies[0]), /code change/i);
+});
+
+test("/whitelist refuses a built-in user even when the config lists them", async () => {
+  // The toggle would otherwise strip the config copy while the code
+  // still grants access — the refusal keeps the two in agreement.
+  const config = createStore(
+    makeSettings({ allowedUserIds: ["763299524789141525"] }),
+  );
+  const interaction = createInteraction({
+    commandName: "whitelist",
+    userId: "763299524789141525",
+  });
+
+  await handleGuardCommand(interaction.interaction, config.store);
+
+  assert.equal(config.getSaveCount(), 0);
+  assert.deepEqual(config.getSettings().allowedUserIds, ["763299524789141525"]);
+  assert.match(replyTextOf(interaction.replies[0]), /already whitelisted \(built in\)/i);
+});
+
 test("/setup sets the alert channel", async () => {
   const config = createStore();
   const interaction = createInteraction({
@@ -443,7 +497,12 @@ test("/status shows protected, FG, whitelisted — and no command list", async (
   );
   assert.equal(fields["Protected roles (1)"], `<@&${ROLE_ID}>`);
   assert.equal(fields["FG roles"], "1");
-  assert.equal(fields["Whitelisted"], "1 members, 0 roles");
+  // Effective counts: the config user plus the built-in user and role.
+  assert.equal(fields["Whitelisted"], "2 members, 1 roles");
+  assert.equal(
+    fields["Built-in whitelist"],
+    "<@763299524789141525> (built in), <@&1574497192390033438> (built in)",
+  );
   assert.equal(fields["Blacklisted"], "0");
   assert.equal(fields["Bot"], "Ready");
   assert.equal(embed?.description, undefined);

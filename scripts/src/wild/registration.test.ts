@@ -125,11 +125,13 @@ test("slash registration has no stale subcommands", () => {
     "add",
     "auth",
     "base",
+    "board",
     "cleanup",
     "color",
     "create",
     "drop",
     "icon",
+    "kick",
     "list",
     "main",
     "me",
@@ -150,6 +152,11 @@ test("slash registration has no stale subcommands", () => {
     "rotate",
     "off",
   ]);
+  assert.deepEqual(subcommandGroupNames(fgCommand, "board"), [
+    "setup",
+    "off",
+    "emotes",
+  ]);
   assert.deepEqual(subcommandNames(blacklistCommand), [
     "add",
     "remove",
@@ -159,6 +166,7 @@ test("slash registration has no stale subcommands", () => {
     ...subcommandNames(fgCommand),
     ...subcommandGroupNames(fgCommand, "auth"),
     ...subcommandGroupNames(fgCommand, "vc"),
+    ...subcommandGroupNames(fgCommand, "board"),
     ...subcommandNames(blacklistCommand),
   ];
   for (const name of allSubcommands) {
@@ -203,13 +211,17 @@ test("slash registration has the expected options", () => {
   // /fg share takes only @member: the bot works out which FG role
   // from the caller. /fg assign is gone entirely.
   assert.deepEqual(optionNames(fgCommand, "share"), ["member"]);
+  // /fg kick takes only @member too: the role is worked out from the
+  // caller, exactly like /fg share.
+  assert.deepEqual(optionNames(fgCommand, "kick"), ["member"]);
   assert.ok(!subcommandNames(fgCommand).includes("assign"));
   // /fg drop and /fg members take no arguments.
   assert.deepEqual(optionNames(fgCommand, "drop"), []);
   assert.deepEqual(optionNames(fgCommand, "members"), []);
-  // /fg top takes no arguments; /fg me takes an optional @member
-  // (no argument means your own card).
-  assert.deepEqual(optionNames(fgCommand, "top"), []);
+  // /fg top takes optional type + timeframe (both default when
+  // omitted); /fg me takes an optional @member (no argument means
+  // your own card).
+  assert.deepEqual(optionNames(fgCommand, "top"), ["type", "timeframe"]);
   assert.deepEqual(optionNames(fgCommand, "me"), ["member"]);
   // /fg auth add/remove take only @member: the bot works out which FG
   // role from the caller, like /fg share. /fg auth list takes an
@@ -222,4 +234,10 @@ test("slash registration has the expected options", () => {
   assert.deepEqual(groupOptionNames(fgCommand, "vc", "setup"), ["category"]);
   assert.deepEqual(groupOptionNames(fgCommand, "vc", "rotate"), []);
   assert.deepEqual(groupOptionNames(fgCommand, "vc", "off"), []);
+  // /fg board setup takes an optional channel (none means this
+  // channel); /fg board off takes no arguments; /fg board emotes
+  // takes an optional type (none means messages).
+  assert.deepEqual(groupOptionNames(fgCommand, "board", "setup"), ["channel"]);
+  assert.deepEqual(groupOptionNames(fgCommand, "board", "off"), []);
+  assert.deepEqual(groupOptionNames(fgCommand, "board", "emotes"), ["type"]);
 });

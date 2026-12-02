@@ -326,9 +326,26 @@ function parseFgPrefix(
     case "members":
     case "list":
     case "cleanup":
-    case "top":
       args.subcommand = action;
       return { command: "fg", args };
+    case "top": {
+      // ,fg top [messages|voice|daily|weekly|monthly] — one optional
+      // word: a type picks that board (daily), a timeframe picks that
+      // window (both boards). No other forms.
+      const word = tail[0]?.toLowerCase();
+      if (tail[1] !== undefined) {
+        return usage("Use ,help fg to see FG commands.");
+      }
+      if (word === "messages" || word === "voice") {
+        args.strings.type = word;
+      } else if (word === "daily" || word === "weekly" || word === "monthly") {
+        args.strings.timeframe = word;
+      } else if (word !== undefined) {
+        return usage("Use ,help fg to see FG commands.");
+      }
+      args.subcommand = "top";
+      return { command: "fg", args };
+    }
     case "me": {
       // ,fg me [@user] — no argument means your own card.
       const memberId = parseUserToken(tail[0]);
@@ -356,6 +373,20 @@ function parseFgPrefix(
       args.users.member = memberId;
       return { command: "fg", args };
     }
+    case "kick": {
+      // ,fg kick @member — the bot works out which FG role from the
+      // caller (their own role, or the one role they can share).
+      const memberId = parseUserToken(tail[0]);
+      if (!memberId) {
+        return usage("Usage: ,fg kick @member");
+      }
+      if (tail[1] !== undefined) {
+        return usage("Use ,help fg to see FG commands.");
+      }
+      args.subcommand = "kick";
+      args.users.member = memberId;
+      return { command: "fg", args };
+    }
     case "vc": {
       const vcAction = tail[0];
       if (vcAction === "rotate" || vcAction === "off") {
@@ -378,6 +409,40 @@ function parseFgPrefix(
         args.subcommandGroup = "vc";
         args.subcommand = "setup";
         if (channelId) args.channels.category = channelId;
+        return { command: "fg", args };
+      }
+      return usage("Use ,help fg to see FG commands.");
+    }
+    case "board": {
+      const boardAction = tail[0];
+      if (boardAction === "off") {
+        if (tail[1] !== undefined) {
+          return usage("Use ,help fg to see FG commands.");
+        }
+        args.subcommandGroup = "board";
+        args.subcommand = "off";
+        return { command: "fg", args };
+      }
+      if (boardAction === "setup") {
+        // ,fg board setup [#channel] — the channel is optional.
+        if (tail[2] !== undefined) {
+          return usage("Use ,help fg to see FG commands.");
+        }
+        const channelId = parseChannelToken(tail[1]);
+        if (tail[1] !== undefined && !channelId) {
+          return usage("Usage: ,fg board setup [#channel]");
+        }
+        args.subcommandGroup = "board";
+        args.subcommand = "setup";
+        if (channelId) args.channels.channel = channelId;
+        return { command: "fg", args };
+      }
+      if (boardAction === "emotes") {
+        // Modals need an interaction, so a prefix message cannot open
+        // one — the shared handler replies with the slash-only note
+        // instead. Extra words are ignored: there is no prefix form.
+        args.subcommandGroup = "board";
+        args.subcommand = "emotes";
         return { command: "fg", args };
       }
       return usage("Use ,help fg to see FG commands.");
@@ -495,6 +560,9 @@ function buildFakeInteraction(
     commandName,
     guild: message.guild,
     guildId: message.guild?.id ?? null,
+    // The channel the prefix command was sent in: /fg board setup
+    // with no channel posts the boards here.
+    channelId: message.channel.id,
     user: message.author,
     member,
     memberPermissions:

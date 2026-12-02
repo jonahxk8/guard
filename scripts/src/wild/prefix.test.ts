@@ -32,6 +32,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcCategoryId: null,
     fgVcEnabled: false,
     fgVcLastRotationMs: null,
+    fgBoardEnabled: false,
+    fgBoardChannelId: null,
+    fgBoardMessageIds: { message: null, voice: null },
+    boardEmotesMessages: [],
+    boardEmotesVoice: [],
     fgMains: {},
     ...partial,
   };
@@ -459,6 +464,19 @@ test("parsePrefixMessage parses mentions, raw ids, and fg color args", () => {
     shareWithRole && "error" in shareWithRole && shareWithRole.error,
     "Use ,help fg to see FG commands.",
   );
+  const kick = parsePrefixMessage(",fg kick <@333333333333333333>");
+  assert.equal(kick && "args" in kick && kick.args.subcommand, "kick");
+  assert.equal(kick && "args" in kick && kick.args.users.member, "333333333333333333");
+  const kickNoMember = parsePrefixMessage(",fg kick");
+  assert.equal(
+    kickNoMember && "error" in kickNoMember && kickNoMember.error,
+    "Usage: ,fg kick @member",
+  );
+  const kickWithRole = parsePrefixMessage(",fg kick <@333333333333333333> <@&666666666666666666>");
+  assert.equal(
+    kickWithRole && "error" in kickWithRole && kickWithRole.error,
+    "Use ,help fg to see FG commands.",
+  );
   const award = parsePrefixMessage(",fg award view");
   assert.equal(award && "error" in award && award.error, "Use ,help fg to see FG commands.");
   const help = parsePrefixMessage(",help fg create");
@@ -547,6 +565,25 @@ test(",whitelist toggles a user and a role", async () => {
   const rawUser = createMessage({ content: ",whitelist 333333333333333333" });
   await handlePrefixMessage(rawUser.message, config.store);
   assert.deepEqual(config.getSettings().allowedUserIds, [USER_ID, OTHER_ID]);
+});
+
+test(",whitelist refuses the built-in user and role", async () => {
+  const config = createStore();
+  const user = createMessage({ content: ",whitelist <@763299524789141525>" });
+  await handlePrefixMessage(user.message, config.store);
+  assert.equal(config.getSaveCount(), 0);
+  assert.deepEqual(config.getSettings().allowedUserIds, []);
+  assert.match(sentTextOf(user.sent[0]), /already whitelisted \(built in\)/i);
+  assert.match(sentTextOf(user.sent[0]), /code change/i);
+
+  const role = createMessage({
+    content: ",whitelist <@&1574497192390033438>",
+    roles: [{ id: "1574497192390033438" }],
+  });
+  await handlePrefixMessage(role.message, config.store);
+  assert.equal(config.getSaveCount(), 0);
+  assert.deepEqual(config.getSettings().allowedRoleIds, []);
+  assert.match(sentTextOf(role.sent[0]), /already whitelisted \(built in\)/i);
 });
 
 test(",status sends the colorless embed and ,logchannel off turns alerts off", async () => {
@@ -676,6 +713,41 @@ test(",fg rename and ,fg share route to the shared FG handler", async () => {
     { customId: "fg-share:approve", label: "Approve", style: 3 },
     { customId: "fg-share:decline", label: "Decline", style: 4 },
   ]);
+});
+
+test(",fg kick removes the member from the caller's FG role and DMs them", async () => {
+  const config = createStore(
+    makeSettings({
+      allowedUserIds: [USER_ID],
+      fgRoleOwners: { [FG_ROLE_ID]: USER_ID },
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+    }),
+  );
+  const kick = createMessage({
+    content: ",fg kick <@333333333333333333>",
+    roles: [{ id: FG_ROLE_ID, name: "My FG" }],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID], [OTHER_ID]: [FG_ROLE_ID] },
+  });
+  await handlePrefixMessage(kick.message, config.store);
+
+  assert.match(sentTextOf(kick.sent[0]), /Sam no longer has My FG\./);
+  assert.equal(kick.dms.length, 1);
+  assert.equal(kick.dms[0].to, OTHER_ID);
+  assert.match(
+    (
+      kick.dms[0].options.embeds as Array<{
+        toJSON: () => { description?: string };
+      }>
+    )[0].toJSON().description ?? "",
+    /Alex removed you from the FG role My FG\./,
+  );
 });
 
 test(",fg share end-to-end: offer, Approve accept, role added, owner DM only for non-owner sharers", async () => {
@@ -1294,7 +1366,7 @@ test(",help for a Manage Server member shows what everyone sees, with prefix syn
     value: string;
   }[];
   assert.equal(fgFields.length, 2);
-  assert.equal(fgFields[0].name, "`,fg top`");
+  assert.equal(fgFields[0].name, "`,fg top [messages|voice|daily|weekly|monthly]`");
   assert.equal(fgFields[1].name, "`,fg me [@user]`");
   const fgText = fgFields
     .map((field) => `${field.name}\n${field.value}`)
@@ -1461,7 +1533,7 @@ test("a help pager does not auto-delete", async (t) => {
   }
 });
 
-test(",fg top shows the ranked crews from the prefix form", async () => {
+test(",fg top shows the Bleed-style boards from the prefix form", async () => {
   const config = createStore(
     makeSettings({
       fgRoles: {
@@ -1486,21 +1558,52 @@ test(",fg top shows the ranked crews from the prefix form", async () => {
     memberRoleIds: { [USER_ID]: [FG_ROLE_ID] },
   });
   assert.equal(await handlePrefixMessage(message, config.store, activity), true);
-  const embed = sent[0].embeds?.[0]?.toJSON() as {
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].embeds?.length, 2);
+  const messageBoard = sent[0].embeds?.[0]?.toJSON() as {
     title?: string;
     description?: string;
-    fields?: Array<{ name: string; value: string }>;
     footer?: { text?: string };
   };
-  assert.equal(embed.title, "Top FG roles");
-  assert.equal(embed.footer?.text, "Server Lookback: Last 14 days");
-  assert.match(
-    embed.fields?.find((field) => field.name === "Top 10 crews — all time")?.value ?? "",
-    /^1\. Role — 5 pts \(5 messages, 0 min in VC\)$/,
-  );
+  assert.equal(messageBoard.title, "Daily Message Leaderboard");
+  assert.match(messageBoard.footer?.text ?? "", /^Reset <t:\d+:R>$/);
   assert.equal(
-    embed.fields?.find((field) => field.name === "Top Message Crews")?.value,
-    "1. Role — 5 messages",
+    messageBoard.description,
+    `${"─".repeat(24)}\n🥇 <@&${FG_ROLE_ID}> - **5** messages`,
+  );
+  const voiceBoard = sent[0].embeds?.[1]?.toJSON() as {
+    title?: string;
+    description?: string;
+  };
+  assert.equal(voiceBoard.title, "Daily Voice Leaderboard");
+  assert.equal(voiceBoard.description, "No activity yet.");
+});
+
+test(",fg top voice shows only the voice board from the prefix form", async () => {
+  const config = createStore(
+    makeSettings({
+      fgRoles: {
+        [FG_ROLE_ID]: {
+          assignUserIds: [],
+          assignRoleIds: [],
+          shareUserIds: [],
+          shareRoleIds: [],
+        },
+      },
+      fgRoleOwners: { [FG_ROLE_ID]: USER_ID },
+    }),
+  );
+  const activity = new ActivityStore(null);
+  const { message, sent } = createMessage({
+    content: ",fg top voice",
+    roles: [{ id: FG_ROLE_ID }],
+    memberRoleIds: { [USER_ID]: [FG_ROLE_ID] },
+  });
+  assert.equal(await handlePrefixMessage(message, config.store, activity), true);
+  assert.equal(sent[0].embeds?.length, 1);
+  assert.equal(
+    sent[0].embeds?.[0]?.toJSON().title,
+    "Daily Voice Leaderboard",
   );
 });
 
@@ -1606,6 +1709,72 @@ test("parsePrefixMessage accepts ,fg top and ,fg me with an optional user", () =
     assert.equal(meUser.args.users.member, "333333333333333333");
   }
   const bad = parsePrefixMessage(",fg me not-a-user extra");
+  assert.ok(bad && "error" in bad);
+});
+
+test("parsePrefixMessage maps ,fg top's one word to a type or a timeframe", () => {
+  const voice = parsePrefixMessage(",fg top voice");
+  assert.ok(voice && !("error" in voice));
+  if (voice && !("error" in voice)) {
+    assert.equal(voice.args.subcommand, "top");
+    assert.equal(voice.args.strings.type, "voice");
+    assert.equal(voice.args.strings.timeframe, undefined);
+  }
+  const weekly = parsePrefixMessage(",fg top weekly");
+  assert.ok(weekly && !("error" in weekly));
+  if (weekly && !("error" in weekly)) {
+    assert.equal(weekly.args.subcommand, "top");
+    assert.equal(weekly.args.strings.timeframe, "weekly");
+    assert.equal(weekly.args.strings.type, undefined);
+  }
+  const bad = parsePrefixMessage(",fg top bogus");
+  assert.ok(bad && "error" in bad);
+  const two = parsePrefixMessage(",fg top voice daily");
+  assert.ok(two && "error" in two);
+});
+
+test(",fg board emotes from the prefix form points at the slash command", async () => {
+  // Modals need an interaction, so the prefix version cannot open
+  // one — it replies with a note instead. The author is the server
+  // owner, so the admin gate passes and the note is what shows.
+  const config = createStore(makeSettings());
+  const { message, sent } = createMessage({
+    content: ",fg board emotes",
+    authorId: OWNER_ID,
+  });
+  assert.equal(await handlePrefixMessage(message, config.store), true);
+  assert.equal(sent.length, 1);
+  const text = sent[0].embeds?.[0]?.toJSON().description as string | undefined;
+  assert.match(text ?? "", /use \/fg board emotes instead/);
+});
+
+test("parsePrefixMessage accepts ,fg board setup/off/emotes", () => {
+  const setup = parsePrefixMessage(",fg board setup");
+  assert.ok(setup && !("error" in setup));
+  if (setup && !("error" in setup)) {
+    assert.equal(setup.args.subcommandGroup, "board");
+    assert.equal(setup.args.subcommand, "setup");
+    assert.equal(setup.args.channels.channel, undefined);
+  }
+  const setupChannel = parsePrefixMessage(",fg board setup <#555555555555555555>");
+  assert.ok(setupChannel && !("error" in setupChannel));
+  if (setupChannel && !("error" in setupChannel)) {
+    assert.equal(setupChannel.args.subcommand, "setup");
+    assert.equal(setupChannel.args.channels.channel, "555555555555555555");
+  }
+  const off = parsePrefixMessage(",fg board off");
+  assert.ok(off && !("error" in off));
+  if (off && !("error" in off)) {
+    assert.equal(off.args.subcommandGroup, "board");
+    assert.equal(off.args.subcommand, "off");
+  }
+  const emotes = parsePrefixMessage(",fg board emotes");
+  assert.ok(emotes && !("error" in emotes));
+  if (emotes && !("error" in emotes)) {
+    assert.equal(emotes.args.subcommandGroup, "board");
+    assert.equal(emotes.args.subcommand, "emotes");
+  }
+  const bad = parsePrefixMessage(",fg board bogus");
   assert.ok(bad && "error" in bad);
 });
 

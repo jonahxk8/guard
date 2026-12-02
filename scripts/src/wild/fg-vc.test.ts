@@ -45,6 +45,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcCategoryId: null,
     fgVcEnabled: false,
     fgVcLastRotationMs: null,
+    fgBoardEnabled: false,
+    fgBoardChannelId: null,
+    fgBoardMessageIds: { message: null, voice: null },
+    boardEmotesMessages: [],
+    boardEmotesVoice: [],
     fgMains: {},
     ...partial,
   };
@@ -861,6 +866,11 @@ test("rotateDueGuilds rotates only due guilds", async () => {
     fgRoleOwners: { [roleId(0)]: OWNER_ID },
     fgVcEnabled: false,
     fgVcLastRotationMs: null,
+    fgBoardEnabled: false,
+    fgBoardChannelId: null,
+    fgBoardMessageIds: { message: null, voice: null },
+    boardEmotesMessages: [],
+    boardEmotesVoice: [],
     fgMains: {},
   });
   const store = {

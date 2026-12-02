@@ -14,8 +14,9 @@ export interface WildEmbedOptions {
   thumbnailUrl?: string;
   /**
    * Footer text. The one exception to "no footer": the activity
-   * boards carry "Server Lookback: Last 14 days" so the window is
-   * visible on the board itself.
+   * boards carry a footer so the window is visible on the board
+   * itself — /fg me carries "Server Lookback: Last 14 days", the
+   * Bleed-style leaderboards carry "Reset <t:unix:R>".
    */
   footerText?: string;
 }
@@ -28,8 +29,10 @@ export interface WildEmbedOptions {
  *   with no accent bar and it blends into the chat background, looking
  *   invisible. Do not add a color back (not black, not dark grey).
  * - Plain title, no footer, no timestamp, no emojis — except the
- *   activity boards, whose footer is the lookback line (see
- *   WildEmbedOptions).
+ *   activity boards, whose footer is the lookback/reset line (see
+ *   WildEmbedOptions), and whose rank badges are the one emoji
+ *   exception (Bleed-style leaderboards only — the badges ARE the
+ *   Bleed look).
  * - Description is one short intro line only, when present at all.
  * - One field per item: field name is the command syntax (in the form
  *   help was invoked with), field value is one short purpose line —

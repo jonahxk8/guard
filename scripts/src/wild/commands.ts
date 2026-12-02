@@ -12,7 +12,7 @@ import {
 } from "discord.js";
 import { ConfigStore, GuildSettings, blacklistCount, blacklistEntries, isBlacklisted } from "./config-store.js";
 import { wildFieldEmbed, wildMessageEmbed } from "./embeds.js";
-import { fetchMemberFresh, isBotAdmin, isWhitelisted } from "./authorization.js";
+import { BUILT_IN_WHITELIST_ROLE_IDS, BUILT_IN_WHITELIST_USER_IDS, effectiveWhitelistRoleIds, effectiveWhitelistUserIds, fetchMemberFresh, isBotAdmin, isBuiltInWhitelistedRole, isBuiltInWhitelistedUser, isWhitelisted } from "./authorization.js";
 import {
   channelDisplayName,
   memberDisplayName,
@@ -290,6 +290,19 @@ async function handleWhitelistCommand(
     targetId = role.id;
     targetLabel = roleDisplayName(role);
     isRole = true;
+  }
+
+  // A coded-in whitelist entry cannot be toggled: /whitelist on it
+  // would either add a duplicate or strip the config copy while the
+  // code still grants access. One refusal covers both directions —
+  // the add attempt reads "already whitelisted (built in)", the
+  // remove attempt reads "can only be removed by a code change".
+  if (isRole ? isBuiltInWhitelistedRole(targetId) : isBuiltInWhitelistedUser(targetId)) {
+    await replyText(
+      interaction,
+      `${targetLabel} is already whitelisted (built in) — it can only be removed by a code change.`,
+    );
+    return;
   }
 
   const currentIds = isRole ? settings.allowedRoleIds : settings.allowedUserIds;
@@ -687,6 +700,16 @@ async function handleStatusCommand(
   if (settings.protectedRoleIds.length > protectedRoles.length) {
     protectedRoles.push(`…and ${settings.protectedRoleIds.length - protectedRoles.length} more.`);
   }
+  const whitelistedUsers = effectiveWhitelistUserIds(settings);
+  const whitelistedRoles = effectiveWhitelistRoleIds(settings);
+  // The coded-in entries, so the user can see why someone has access
+  // without digging through the config. Mentions render as names in
+  // Discord; a config entry that duplicates a built-in one is listed
+  // once, as built in.
+  const builtInWhitelist = [
+    ...BUILT_IN_WHITELIST_USER_IDS.map((id) => `<@${id}> (built in)`),
+    ...BUILT_IN_WHITELIST_ROLE_IDS.map((id) => `<@&${id}> (built in)`),
+  ].join(", ");
   const fields: { name: string; value: string }[] = [
     {
       name: `Protected roles (${settings.protectedRoleIds.length})`,
@@ -699,8 +722,11 @@ async function handleStatusCommand(
     },
     {
       name: "Whitelisted",
-      value: `${settings.allowedUserIds.length} members, ${settings.allowedRoleIds.length} roles`,
+      value: `${whitelistedUsers.length} members, ${whitelistedRoles.length} roles`,
     },
+    ...(builtInWhitelist
+      ? [{ name: "Built-in whitelist", value: builtInWhitelist }]
+      : []),
     { name: "Blacklisted", value: `${blacklistCount(settings)}` },
     {
       name: "Alerts",

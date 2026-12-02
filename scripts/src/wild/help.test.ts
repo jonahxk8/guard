@@ -25,7 +25,7 @@ import {
   type HelpPage,
 } from "./help.js";
 import type { ConfigStore, GuildSettings } from "./config-store.js";
-import { ADMIN_ROLE_IDS } from "./authorization.js";
+import { ADMIN_ROLE_IDS, BUILT_IN_WHITELIST_ROLE_IDS, BUILT_IN_WHITELIST_USER_IDS } from "./authorization.js";
 
 // Personas: FULL sees everything; OWNER is the server owner; ADMIN holds
 // a staff admin role; WHITELISTED is whitelisted staff; FG_OWNER owns an FG
@@ -121,6 +121,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcCategoryId: null,
     fgVcEnabled: false,
     fgVcLastRotationMs: null,
+    fgBoardEnabled: false,
+    fgBoardChannelId: null,
+    fgBoardMessageIds: { message: null, voice: null },
+    boardEmotesMessages: [],
+    boardEmotesVoice: [],
     fgMains: {},
     ...partial,
   };
@@ -188,7 +193,7 @@ test("main help page lists the 3 categories as fields, with category buttons", (
     ["Guard", "FG", "Blacklist"],
   );
   assert.match(result.page.fields[0].value, /Protect roles/);
-  assert.match(result.page.fields[1].value, /21 commands/);
+  assert.match(result.page.fields[1].value, /25 commands/);
   assert.match(result.page.description ?? "", /\/help <command>/);
   assert.deepEqual(
     result.page.buttons.map((button) => button.label),
@@ -204,7 +209,7 @@ test("/help fg page 1 has 7 commands and a Next button", () => {
   const result = resolveHelpTopic("fg");
   assert.equal(result.kind, "embed");
   if (result.kind !== "embed") return;
-  assert.equal(result.page.title, "Help - FG (1/3)");
+  assert.equal(result.page.title, "Help - FG (1/4)");
   assert.equal(result.page.fields.length, 7);
   assert.equal(result.page.fields[0].name, "`/fg base @role`");
   assert.equal(result.page.fields[0].value, "Set the FG base role");
@@ -223,38 +228,54 @@ test("/help fg page 1 has 7 commands and a Next button", () => {
   assert.doesNotMatch(fieldTextFromPage(result.page), /,fg /);
 });
 
-test("/help fg page 2 has drop, members, list, cleanup, share, and auth, and Prev/Next buttons", () => {
+test("/help fg page 2 has drop, members, list, cleanup, share, kick, and auth add, and Prev/Next buttons", () => {
   const result = resolveHelpTarget("category:fg:2");
   assert.equal(result.kind, "embed");
   if (result.kind !== "embed") return;
-  assert.equal(result.page.title, "Help - FG (2/3)");
+  assert.equal(result.page.title, "Help - FG (2/4)");
   assert.equal(result.page.fields.length, 7);
   assert.equal(result.page.fields[0].name, "`/fg drop`");
   assert.equal(result.page.fields[1].name, "`/fg members`");
   assert.equal(result.page.fields[2].name, "`/fg list`");
   assert.equal(result.page.fields[3].name, "`/fg cleanup`");
   assert.equal(result.page.fields[4].name, "`/fg share @member`");
-  assert.equal(result.page.fields[5].name, "`/fg auth add @member`");
-  assert.equal(result.page.fields[6].name, "`/fg auth remove @member`");
+  assert.equal(result.page.fields[5].name, "`/fg kick @member`");
+  assert.equal(result.page.fields[6].name, "`/fg auth add @member`");
   assert.deepEqual(
     result.page.buttons.map((button) => button.label),
     ["Prev", "Next", "Back"],
   );
 });
 
-test("/help fg page 3 has auth list, top, me, main, and the vc commands, and a Prev button", () => {
+test("/help fg page 3 has auth remove, auth list, top, me, main, and vc setup and rotate, and a Prev button", () => {
   const result = resolveHelpTarget("category:fg:3");
   assert.equal(result.kind, "embed");
   if (result.kind !== "embed") return;
-  assert.equal(result.page.title, "Help - FG (3/3)");
+  assert.equal(result.page.title, "Help - FG (3/4)");
   assert.equal(result.page.fields.length, 7);
-  assert.equal(result.page.fields[0].name, "`/fg auth list [@role]`");
-  assert.equal(result.page.fields[1].name, "`/fg top`");
-  assert.equal(result.page.fields[2].name, "`/fg me [@user]`");
-  assert.equal(result.page.fields[3].name, "`/fg main <name>`");
-  assert.equal(result.page.fields[4].name, "`/fg vc setup [#category]`");
-  assert.equal(result.page.fields[5].name, "`/fg vc rotate`");
-  assert.equal(result.page.fields[6].name, "`/fg vc off`");
+  assert.equal(result.page.fields[0].name, "`/fg auth remove @member`");
+  assert.equal(result.page.fields[1].name, "`/fg auth list [@role]`");
+  assert.equal(result.page.fields[2].name, "`/fg top [type] [timeframe]`");
+  assert.equal(result.page.fields[3].name, "`/fg me [@user]`");
+  assert.equal(result.page.fields[4].name, "`/fg main <name>`");
+  assert.equal(result.page.fields[5].name, "`/fg vc setup [#category]`");
+  assert.equal(result.page.fields[6].name, "`/fg vc rotate`");
+  assert.deepEqual(
+    result.page.buttons.map((button) => button.label),
+    ["Prev", "Next", "Back"],
+  );
+});
+
+test("/help fg page 4 has vc off and the board commands, and a Prev button", () => {
+  const result = resolveHelpTarget("category:fg:4");
+  assert.equal(result.kind, "embed");
+  if (result.kind !== "embed") return;
+  assert.equal(result.page.title, "Help - FG (4/4)");
+  assert.equal(result.page.fields.length, 4);
+  assert.equal(result.page.fields[0].name, "`/fg vc off`");
+  assert.equal(result.page.fields[1].name, "`/fg board setup [#channel]`");
+  assert.equal(result.page.fields[2].name, "`/fg board off`");
+  assert.equal(result.page.fields[3].name, "`/fg board emotes [type]`");
   assert.deepEqual(
     result.page.buttons.map((button) => button.label),
     ["Prev", "Back"],
@@ -357,7 +378,7 @@ test("normal user FG page shows top and me only", () => {
   if (result.kind !== "embed") return;
   assert.equal(result.page.title, "Help - FG");
   assert.equal(result.page.fields.length, 2);
-  assert.equal(result.page.fields[0].name, "`/fg top`");
+  assert.equal(result.page.fields[0].name, "`/fg top [type] [timeframe]`");
   assert.equal(result.page.fields[1].name, "`/fg me [@user]`");
   assert.equal(result.page.description, "Personal FG roles");
   assert.deepEqual(
@@ -390,7 +411,7 @@ test("personas see exactly the FG commands they can use", () => {
     if (first.kind !== "embed") return fields;
     fields.push(...first.page.fields.map((field) => field.name));
     // Only fetch later pages when the filtered list actually spans
-    // more than one page (FG can span 3 now).
+    // more than one page (FG can span 4 now).
     const pageCount = Number(first.page.title.match(/\((\d+)\/(\d+)\)/)?.[2] ?? "1");
     for (let page = 2; page <= pageCount; page += 1) {
       const next = resolveHelpTarget(`category:fg:${page}`, ctx);
@@ -412,14 +433,18 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg list`",
     "`/fg cleanup`",
     "`/fg share @member`",
+    "`/fg kick @member`",
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
-    "`/fg top`",
+    "`/fg top [type] [timeframe]`",
     "`/fg me [@user]`",
     "`/fg vc setup [#category]`",
     "`/fg vc rotate`",
     "`/fg vc off`",
+    "`/fg board setup [#channel]`",
+    "`/fg board off`",
+    "`/fg board emotes [type]`",
   ]);
   // Staff admin (not whitelisted, owns no FG role): like the owner for
   // FG — creation, sharing, and auth included — except rename/icon/remove
@@ -433,14 +458,18 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg list`",
     "`/fg cleanup`",
     "`/fg share @member`",
+    "`/fg kick @member`",
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
-    "`/fg top`",
+    "`/fg top [type] [timeframe]`",
     "`/fg me [@user]`",
     "`/fg vc setup [#category]`",
     "`/fg vc rotate`",
     "`/fg vc off`",
+    "`/fg board setup [#channel]`",
+    "`/fg board off`",
+    "`/fg board emotes [type]`",
   ]);
   // Whitelisted staff: creation, listing, sharing, and auth.
   assert.deepEqual(seen(WHITELISTED), [
@@ -450,10 +479,11 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg members`",
     "`/fg list`",
     "`/fg share @member`",
+    "`/fg kick @member`",
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
-    "`/fg top`",
+    "`/fg top [type] [timeframe]`",
     "`/fg me [@user]`",
   ]);
   // FG owner: their own role, sharing, and auth — nothing admin-only.
@@ -465,10 +495,11 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg drop`",
     "`/fg members`",
     "`/fg share @member`",
+    "`/fg kick @member`",
     "`/fg auth add @member`",
     "`/fg auth remove @member`",
     "`/fg auth list [@role]`",
-    "`/fg top`",
+    "`/fg top [type] [timeframe]`",
     "`/fg me [@user]`",
     "`/fg main <name>`",
   ]);
@@ -479,13 +510,14 @@ test("personas see exactly the FG commands they can use", () => {
     "`/fg drop`",
     "`/fg members`",
     "`/fg share @member`",
-    "`/fg top`",
+    "`/fg kick @member`",
+    "`/fg top [type] [timeframe]`",
     "`/fg me [@user]`",
     "`/fg main <name>`",
   ]);
-  assert.deepEqual(seen(SHARER), ["`/fg members`", "`/fg share @member`", "`/fg top`", "`/fg me [@user]`"]);
+  assert.deepEqual(seen(SHARER), ["`/fg members`", "`/fg share @member`", "`/fg kick @member`", "`/fg top [type] [timeframe]`", "`/fg me [@user]`"]);
   // Plain member: only the activity commands.
-  assert.deepEqual(seen(NORMAL), ["`/fg top`", "`/fg me [@user]`"]);
+  assert.deepEqual(seen(NORMAL), ["`/fg top [type] [timeframe]`", "`/fg me [@user]`"]);
 });
 
 test("personas see the right categories on the main page", () => {
@@ -507,12 +539,12 @@ test("personas see the right categories on the main page", () => {
   const fgOwnerMain = resolveHelpTopic(null, FG_OWNER);
   assert.equal(fgOwnerMain.kind, "embed");
   if (fgOwnerMain.kind === "embed") {
-    assert.match(fgOwnerMain.page.fields[0]?.value ?? "", /13 commands/);
+    assert.match(fgOwnerMain.page.fields[0]?.value ?? "", /14 commands/);
   }
   const holderMain = resolveHelpTopic(null, HOLDER);
   assert.equal(holderMain.kind, "embed");
   if (holderMain.kind === "embed") {
-    assert.match(holderMain.page.fields[0]?.value ?? "", /6 commands/);
+    assert.match(holderMain.page.fields[0]?.value ?? "", /7 commands/);
   }
 });
 
@@ -553,16 +585,16 @@ test("normal prefix user sees FG only, with prefix syntax", () => {
   if (fg.kind === "embed") {
     // The activity commands are open to everyone, prefix form.
     assert.equal(fg.page.fields.length, 2);
-    assert.equal(fg.page.fields[0].name, "`,fg top`");
+    assert.equal(fg.page.fields[0].name, "`,fg top [messages|voice|daily|weekly|monthly]`");
     assert.equal(fg.page.fields[1].name, "`,fg me [@user]`");
     assert.equal(fg.page.description, "Personal FG roles");
   }
 });
 
-test("single-word help topics resolve for fg add, fg list, fg drop, fg members, fg top, fg me, fg main, and fg vc setup", () => {
+test("single-word help topics resolve for fg add, fg list, fg drop, fg members, fg top, fg me, fg main, fg kick, and fg vc setup", () => {
   // /help add and /help list used to fall through to "No help for ..."
   // because FG_SINGLE_WORDS had no entries for them.
-  for (const topic of ["add", "list", "drop", "members", "top", "me", "main"]) {
+  for (const topic of ["add", "list", "drop", "members", "top", "me", "main", "kick"]) {
     const result = resolveHelpTopic(topic);
     assert.equal(result.kind, "embed", topic);
     if (result.kind !== "embed") continue;
@@ -573,7 +605,7 @@ test("single-word help topics resolve for fg add, fg list, fg drop, fg members, 
   if (vc.kind === "embed") {
     assert.match(vc.page.title, /fg vc setup/i);
   }
-  for (const topic of ["fg add", "fg list", "fg drop", "fg members", "fg top", "fg me", "fg main", "fg vc setup", "fg vc rotate", "fg vc off"]) {
+  for (const topic of ["fg add", "fg list", "fg drop", "fg members", "fg top", "fg me", "fg main", "fg kick", "fg vc setup", "fg vc rotate", "fg vc off", "fg board setup", "fg board off", "fg board emotes"]) {
     const result = resolveHelpTopic(topic);
     assert.equal(result.kind, "embed", topic);
   }
@@ -653,6 +685,26 @@ test("isHelpPrivileged: owner, staff admin, and whitelisted pass; Discord Admini
     ),
     true,
     "whitelisted role",
+  );
+  // Built-in entries count with an empty config: the coded-in user,
+  // and a member holding the coded-in role, both see the full menu.
+  assert.equal(
+    isHelpPrivileged(
+      { id: BUILT_IN_WHITELIST_USER_IDS[0], permissions: { has: () => false }, roles: { cache: { some: () => false } } },
+      "999999999999999999",
+      empty,
+    ),
+    true,
+    "built-in whitelisted user",
+  );
+  assert.equal(
+    isHelpPrivileged(
+      { ...normalMember(), roles: { cache: { some: (predicate: (role: { id: string }) => boolean) => predicate({ id: BUILT_IN_WHITELIST_ROLE_IDS[0] }) } } },
+      "999999999999999999",
+      empty,
+    ),
+    true,
+    "built-in whitelisted role",
   );
   assert.equal(isHelpPrivileged(normalMember(), "999999999999999999", empty), false, "normal user");
   assert.equal(isHelpPrivileged(null, "999999999999999999", empty), true, "no member to check");
@@ -748,10 +800,10 @@ test("help buttons: the owner navigates to FG page 2, a stranger is rejected", a
     "111111111111111111",
   );
   const page = await handleHelpButton(owner.button);
-  assert.equal(page?.title, "Help - FG (2/3)");
+  assert.equal(page?.title, "Help - FG (2/4)");
   assert.equal(owner.calls[0]?.kind, "update");
   const update = owner.calls[0]?.data as { embeds?: EmbedBuilder[] };
-  assert.equal(update.embeds?.[0].toJSON().title, "Help - FG (2/3)");
+  assert.equal(update.embeds?.[0].toJSON().title, "Help - FG (2/4)");
 
   const stranger = createButton(
     "wild-help:111111111111111111:category:fg:2",
@@ -792,7 +844,7 @@ test("help buttons: Back from a command page returns to its category page", asyn
     "111111111111111111",
   );
   const page = await handleHelpButton(button);
-  assert.equal(page?.title, "Help - FG (2/3)");
+  assert.equal(page?.title, "Help - FG (2/4)");
   assert.equal(calls[0]?.kind, "update");
 });
 

@@ -60,7 +60,7 @@ server owner, a staff admin role, a whitelisted member, or literal
 Manage Server. `/fg create` and `/fg add` need the server owner, a
 staff admin role, or a whitelisted member. `/fg color` needs an FG
 role of your own. `/fg rename`, `/fg icon`, `/fg remove`,
-`/fg share`, `/fg drop`, `/fg members`, and `/fg auth` work on your
+`/fg share`, `/fg kick`, `/fg drop`, `/fg members`, and `/fg auth` work on your
 own FG role (or one you can share). The Discord Administrator
 permission alone grants nothing anywhere — see \"Who is an admin\"
 below.
@@ -106,7 +106,14 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
   protecting it (tap again). The prefix is `,guard`, not `,protect`,
   because Greed owns `,protect` (see "No clash with Greed" below).
 - `/whitelist @user` or `@role` / `,whitelist @user` or `@role` —
-  whitelist someone, or remove them (tap again).
+  whitelist someone, or remove them (tap again). Two entries are
+  coded into the bot instead of the saved config: user
+  763299524789141525 (1umk) and role 1574497192390033438. They count
+  as whitelisted in every server, survive config changes, and show in
+  `/status` as "(built in)". `/whitelist` on one of them refuses —
+  it can only be removed by a code change. Whitelisted members can
+  share and kick from any FG role (see `/fg kick` below), so a
+  whitelisted role hands that power to everyone holding it.
 - `/status` / `,status` — view protection status, including any
   protected or FG roles the bot can't manage.
 - `/setup #channel` / `,logchannel #channel` or `,logchannel off` —
@@ -164,6 +171,15 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
   member (see "Sharing FG roles" below). The role is picked for you:
   your own FG role first, otherwise the one FG role you can share.
   The offer pings the member it is for, so they see it.
+- `/fg kick @member` / `,fg kick @member` — remove a member from an
+  FG role. The FG role's owner, or someone authorised to share that
+  role, can kick; the role is worked out from you, like `/fg share`.
+  The server owner and staff admins cannot kick from a role they
+  neither own nor are authed to share. Kicking removes the role only
+  — the member keeps any authorisation to share it — and their points
+  stay with the crew, like when they drop the role. The kicked member
+  gets a one-line DM naming the role and who removed them. No
+  confirmation: kicking is reversible by sharing the role again.
 - `/fg auth add @member` / `,fg auth add @member` — let
   someone share one of your FG roles, without giving them the role
   (the FG role's owner, the server owner, staff admins, or whitelisted
@@ -181,11 +197,7 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
 - `/fg auth list [@role]` / `,fg auth list [@role]` — list who can share
   an FG role, owner first (same gate as auth add). The role is optional:
   leave it out and the bot uses your FG role.
-- `/fg top` / `,fg top` — the activity board (Statbot's `s?t` style):
-  the top 3 message crews, top 3 voice crews, top 3 message channels,
-  and top 3 voice channels over the last 14 days, then the top 10 crews
-  by all-time total score, messages and voice shown separately per crew.
-  Open to everyone.
+- `/fg top [type] [timeframe]` / `,fg top [messages|voice|daily|weekly|monthly]` — the FG leaderboards, Bleed-style: two embeds in one reply, "Daily Message Leaderboard" + "Daily Voice Leaderboard" (titles change with the timeframe), top 10 FG crews by messages and by voice in the window, rank badges (🥇🥈🥉, then keycap digits), bold counts with commas (1,510) and voice hours to one decimal (12.5 hours), and a "Reset <t:unix:R>" footer counting down to the window's end. Daily = today (UTC), weekly = Monday through today, monthly = the 1st through today. Slash takes optional `type` (messages | voice | both) and `timeframe` (daily | weekly | monthly); prefix takes one optional word (a type picks that board, daily; a timeframe picks that window, both boards). Empty boards say "No activity yet." Open to everyone. The old Statbot board is gone from `/fg top` — no top-3 lists, no top channels, no sparklines, no all-time top-10. `/fg me` is untouched and stays the Statbot-style card. Rank badges are Unicode emojis — a deliberate exception to Wild's no-emoji rule, because the badges ARE the Bleed look.
 - `/fg me [@user]` / `,fg me [@user]` — your activity board, or
   someone else's (Statbot's `s?me` / `s?u` style): your FG role, your
   server ranks (Message #N, Voice #N), your rank inside your crew,
@@ -209,6 +221,9 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
 - `/fg vc off` / `,fg vc off` — stop the weekly FG voice channel
   rotation. Existing voice channels are left in place (owner, staff
   admin, or Manage Server).
+- `/fg board setup [#channel]` / `,fg board setup [#channel]` — post the daily message + voice leaderboards as two public messages in a channel (or this channel), and refresh them every 10 minutes (owner, staff admin, or Manage Server). Re-running setup in another channel moves the boards. See "FG leaderboards" below.
+- `/fg board off` / `,fg board off` — stop auto-updating the posted leaderboards. The posted messages are left in place (owner, staff admin, or Manage Server).
+- `/fg board emotes [type]` — set custom rank emotes for one leaderboard (messages by default, or voice), via a pop-up form: one emoji per line, 1st to 10th place, blank line = the default badge for that rank. An empty form resets that board to the defaults. A custom emoji must come from a server Wild is in, otherwise it renders as broken text. Slash only — `,fg board emotes` just tells you to use the slash command, because a prefix message cannot open a pop-up form (owner, staff admin, or Manage Server).
 - `/blacklist add @user @role` / `,blacklist add @user @role` —
   blacklist a member from a protected role (owner, staff admin,
   whitelisted, or Manage Server).
@@ -491,8 +506,9 @@ bot credits each open session only up to its last saved heartbeat,
 then starts a fresh session if the member is still in voice.
 Messages are credited the moment they are counted. The boards read
 the store fresh on every invocation — there is no cache — so running
-`/fg top` or `/fg me` again shows the fresh numbers; the board
-message itself never auto-refreshes.
+`/fg top` or `/fg me` again shows the fresh numbers. A `/fg top`
+reply never auto-refreshes — run it again; the auto-posted boards
+(`/fg board setup`) refresh every 10 minutes instead.
 
 Points stay with the crew: when a holder drops or loses an FG role,
 their points stay with that crew; they stop accruing for it from
@@ -513,6 +529,65 @@ Intents — the same intent the `,` prefix commands need). If it is
 off, chat counts nothing and the bot logs one clear `[wild]` warning
 on startup. Voice tracking needs the Guild Voice States intent
 (not privileged).
+
+## FG leaderboards
+
+The activity tracking above is shown Bleed-style: two boards, message
+and voice, ranking FG crews (roles) — never individual members. Each
+board is an embed titled e.g. "Daily Message Leaderboard", a thin
+divider under the title, then ranked rows: rank badge + the FG role +
+" - **29** messages" (count bold, unit plain) or " - **12.5** hours"
+(voice, one decimal), and a "Reset <t:unix:R>" footer counting down
+to the window's end (Bleed's "Reset in a day"). Top 10 rows. Three
+timeframes: daily (today, UTC), weekly (Monday 00:00 UTC through
+today), monthly (the 1st through today). Empty boards say
+"No activity yet."
+
+Rank badges are Unicode by default: 🥇🥈🥉 for 1st–3rd, keycap digits
+4️⃣–🔟 for 4th–10th. That is a deliberate, documented exception to
+Wild's no-emoji rule — the badges ARE the Bleed look. Wild cannot use
+Bleed's custom rank emojis (different bot, no access to those emoji
+ids — they would render as broken text). There is no custom-rank-emote
+config beyond `/fg board emotes` (see below); Bleed's emotes modal is
+per-type too, so Wild's is as well, with separate lists for messages
+and voice.
+
+What is NOT copied from Bleed: Streaming Hours — Wild does not track
+streaming, and there is no streaming board or code path at all. Only
+Messages and Voice.
+
+On demand: `/fg top [type] [timeframe]` (slash) or `,fg top [word]`
+(prefix, one optional word) — ephemeral, open to everyone. The reply
+does not auto-refresh; run it again for fresh numbers.
+
+Auto-posted: `/fg board setup [#channel]` posts the daily boards as
+two public messages in a channel (or the current channel when none is
+given) and refreshes them every 10 minutes, editing the posted
+messages in place. Re-running setup in another channel moves the
+boards (the old messages are deleted first). `/fg board off` stops
+the refresh and leaves the posted messages in place. If a posted
+message is deleted by hand, the next refresh re-posts it and stores
+the new id. If the channel is gone or the bot cannot send there, the
+bot logs a `[wild]` warning and keeps the config — it never crashes
+and never deletes the config. A Railway restart resumes the refresh
+from the stored channel + message ids. The auto-posted boards always
+show the daily window.
+
+Custom rank emotes: `/fg board emotes [type]` (slash only,
+admin-gated like setup) opens a pop-up form with one paragraph field,
+prefilled with that type's current custom emotes, one per line. Each
+non-blank line must be exactly one emoji — a custom emoji string
+`<:name:id>` / `<a:name:id>` or a single Unicode emoji — at most 10
+lines. A bad line rejects the whole submit (the error names the line
+number) and nothing is saved. An empty form (or all blank lines)
+resets that type to the defaults; fewer than 10 lines pad the rest
+with defaults. The two types' lists are independent, and the emotes
+apply to both `/fg top` and the auto-posted boards. A custom emoji
+must come from a server Wild is in, otherwise it renders as broken
+text — validation checks the format only, never the cache.
+`,fg board emotes` cannot open the form (modals need an interaction,
+a prefix message has none), so it replies telling you to use
+`/fg board emotes` instead.
 
 ## FG voice channels
 

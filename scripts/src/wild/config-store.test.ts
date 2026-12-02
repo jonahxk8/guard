@@ -147,6 +147,12 @@ test("persists FG base, sharers, and owner settings", async () => {
     assert.equal(legacy.get(GUILD_ID).fgBaseRoleId, null);
     assert.deepEqual(legacy.get(GUILD_ID).fgRoleOwners, {});
     assert.deepEqual(legacy.get(GUILD_ID).fgRoleSharers, {});
+    // Old configs without the board fields load as off / empty.
+    assert.equal(legacy.get(GUILD_ID).fgBoardEnabled, false);
+    assert.equal(legacy.get(GUILD_ID).fgBoardChannelId, null);
+    assert.deepEqual(legacy.get(GUILD_ID).fgBoardMessageIds, { message: null, voice: null });
+    assert.deepEqual(legacy.get(GUILD_ID).boardEmotesMessages, []);
+    assert.deepEqual(legacy.get(GUILD_ID).boardEmotesVoice, []);
 
     // Old configs that still store fgAwardRoleId load without error,
     // and the award role is never granted or written back.
@@ -168,6 +174,47 @@ test("persists FG base, sharers, and owner settings", async () => {
     await withAward.load();
     assert.equal("fgAwardRoleId" in withAward.get(GUILD_ID), false);
     assert.deepEqual(withAward.get(GUILD_ID).fgRoleSharers, {});
+  } finally {
+    if (previousConfigPath === undefined) {
+      delete process.env.WILD_CONFIG_PATH;
+    } else {
+      process.env.WILD_CONFIG_PATH = previousConfigPath;
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("persists FG board settings and custom rank emotes", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "wild-config-board-test-"));
+  const configPath = path.join(directory, "wild-config.json");
+  const previousConfigPath = process.env.WILD_CONFIG_PATH;
+  process.env.WILD_CONFIG_PATH = configPath;
+
+  try {
+    const store = new ConfigStore();
+    await store.load();
+    await store.set(GUILD_ID, {
+      ...store.get(GUILD_ID),
+      fgBoardEnabled: true,
+      fgBoardChannelId: "777777777777777777",
+      fgBoardMessageIds: { message: "888888888888888888", voice: "999999999999999999" },
+      boardEmotesMessages: ["<:gold:111111111111111111>", "🔥"],
+      boardEmotesVoice: ["⭐"],
+    });
+
+    const reloaded = new ConfigStore();
+    await reloaded.load();
+    assert.equal(reloaded.get(GUILD_ID).fgBoardEnabled, true);
+    assert.equal(reloaded.get(GUILD_ID).fgBoardChannelId, "777777777777777777");
+    assert.deepEqual(reloaded.get(GUILD_ID).fgBoardMessageIds, {
+      message: "888888888888888888",
+      voice: "999999999999999999",
+    });
+    assert.deepEqual(reloaded.get(GUILD_ID).boardEmotesMessages, [
+      "<:gold:111111111111111111>",
+      "🔥",
+    ]);
+    assert.deepEqual(reloaded.get(GUILD_ID).boardEmotesVoice, ["⭐"]);
   } finally {
     if (previousConfigPath === undefined) {
       delete process.env.WILD_CONFIG_PATH;

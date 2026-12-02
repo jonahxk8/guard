@@ -41,10 +41,12 @@ import { describeDiscordError } from "./reply.js";
  * existed load fine (a missing map counts as empty). Atomic
  * temp-file+rename saves, mode 0600, like ConfigStore.
  *
- * The boards (/fg top, /fg me) are a 14-day lookback, Statbot-style:
- * server ranks, 1d/7d/14d counts, top channels, and text sparklines
- * over the last 14 days. A user's channel totals and server ranks
- * are per-person across all their FG roles (not role-scoped) — a
+ * The boards: /fg me is a 14-day lookback, Statbot-style (server
+ * ranks, 1d/7d/14d counts, top channels, text sparklines over the
+ * last 14 days), while /fg top is Bleed-style: daily / weekly /
+ * monthly crew leaderboards, top 10 by messages and by voice, with
+ * rank badges and a reset line. A user's channel totals and server
+ * ranks are per-person across all their FG roles (not role-scoped) — a
  * person has one message count, one top channel — while their rank
  * inside a crew and their displayed FG role stay tied to the crew
  * their activity credits (their main FG role).
@@ -74,6 +76,7 @@ export const MESSAGE_COOLDOWN_MS = 10_000;
 export const MIN_MESSAGE_LENGTH = 4;
 export const VC_POINTS_PER_MINUTE = 2;
 export const HEARTBEAT_MS = 60_000;
+const DAY_MS = 24 * 60 * 60 * 1_000;
 const SAVE_DEBOUNCE_MS = 1_000;
 const MAX_SEEN_MESSAGE_IDS = 5_000;
 
@@ -179,6 +182,84 @@ export function formatVcDuration(totalSeconds: number): string {
   const rest = minutes % 60;
   return rest === 0 ? `${hours}h` : `${hours}h ${rest}m`;
 }
+
+/** Bleed-style leaderboard windows (all UTC days, like the buckets). */
+export type LeaderboardTimeframe = "daily" | "weekly" | "monthly";
+
+/**
+ * Date keys for a Bleed-style window ending today (UTC): daily is
+ * today only, weekly is Monday through today, monthly is the 1st
+ * through today.
+ */
+export function datesForTimeframe(
+  nowMs: number,
+  timeframe: LeaderboardTimeframe,
+): string[] {
+  const todayStart = utcDayStart(nowMs);
+  if (timeframe === "daily") return [utcDateString(todayStart)];
+  let start: number;
+  if (timeframe === "weekly") {
+    // Monday 00:00 UTC: getUTCDay is 0 (Sunday) .. 6 (Saturday).
+    const daysSinceMonday = (new Date(todayStart).getUTCDay() + 6) % 7;
+    start = todayStart - daysSinceMonday * DAY_MS;
+  } else {
+    const date = new Date(todayStart);
+    start = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+  }
+  const dayCount = Math.round((todayStart - start) / DAY_MS) + 1;
+  return rangeDates(nowMs, dayCount);
+}
+
+/**
+ * Unix ms when the current Bleed-style window ends — the reset
+ * moment the board footer counts down to: next UTC midnight (daily),
+ * next Monday 00:00 UTC (weekly), or the 1st of next month 00:00 UTC
+ * (monthly).
+ */
+export function timeframeResetMs(
+  nowMs: number,
+  timeframe: LeaderboardTimeframe,
+): number {
+  const todayStart = utcDayStart(nowMs);
+  if (timeframe === "daily") return todayStart + DAY_MS;
+  if (timeframe === "weekly") {
+    const daysSinceMonday = (new Date(todayStart).getUTCDay() + 6) % 7;
+    return todayStart - daysSinceMonday * DAY_MS + 7 * DAY_MS;
+  }
+  const date = new Date(todayStart);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
+}
+
+/** "1,510" — Bleed-style counts use comma separators, not k-suffixes. */
+export function formatCountCommas(value: number): string {
+  return value.toLocaleString("en-US");
+}
+
+/** Bleed-style voice time, number only with one decimal: "12.5" (the board row adds " hours"). */
+export function formatHoursOneDecimal(vcSeconds: number): string {
+  return (vcSeconds / 3600).toFixed(1);
+}
+
+/**
+ * Rank badges for the Bleed-style leaderboards: 🥇🥈🥉 for 1st–3rd,
+ * keycap digits for 4th–10th. This is a deliberate, documented
+ * exception to Wild's no-emoji rule — the badges ARE the Bleed look.
+ * Wild cannot use Bleed's custom rank emojis (different bot, no
+ * access to those emoji ids — they would render as broken text), so
+ * Unicode badges stand in. There is no custom-rank-emote config.
+ */
+export const RANK_BADGES = [
+  "🥇",
+  "🥈",
+  "🥉",
+  "4️⃣",
+  "5️⃣",
+  "6️⃣",
+  "7️⃣",
+  "8️⃣",
+  "9️⃣",
+  "🔟",
+];
 
 /**
  * Statbot-style count: plain below 1000, then "1.51k" for 1510,

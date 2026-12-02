@@ -16,7 +16,7 @@ import {
   whitelistCommand,
 } from "./wild/commands.js";
 import { wildMessageEmbed } from "./wild/embeds.js";
-import { fgCommand, handleFgCommand } from "./wild/fg-booster.js";
+import { fgCommand, handleBoardEmotesSubmit, handleFgCommand } from "./wild/fg-booster.js";
 import { handleHelpCommand, helpCommand } from "./wild/help.js";
 import { handlePrefixMessage } from "./wild/prefix.js";
 import { ConfigStore } from "./wild/config-store.js";
@@ -25,6 +25,10 @@ import {
   FG_VC_CHECK_INTERVAL_MS,
   rotateDueGuilds,
 } from "./wild/fg-vc.js";
+import {
+  FG_BOARD_REFRESH_INTERVAL_MS,
+  refreshFgBoards,
+} from "./wild/fg-board.js";
 import { describeDiscordError } from "./wild/reply.js";
 import { getUnmanageableRoleIds, guardAuditLogEntry, sweepMissedGrants } from "./wild/role-guard.js";
 
@@ -147,6 +151,17 @@ async function main(): Promise<void> {
     vcTimer.unref?.();
     log("FG voice channels: weekly rotation checks hourly (/fg vc setup).");
 
+    // Auto-posted FG leaderboards (Bleed-style): refresh guilds
+    // whose boards are enabled — once now (for overdue guilds / a
+    // Railway restart) and every 10 minutes after. Channel + message
+    // ids are persisted, so a restart just resumes the refresh.
+    await refreshFgBoards(readyClient, store, activity).catch(() => undefined);
+    const boardTimer = setInterval(() => {
+      void refreshFgBoards(readyClient, store, activity).catch(() => undefined);
+    }, FG_BOARD_REFRESH_INTERVAL_MS);
+    boardTimer.unref?.();
+    log("FG leaderboards: auto-posted boards refresh every 10 minutes (/fg board setup).");
+
     // Grants made while the bot was down (e.g. during a Railway
     // redeploy) never fire GuildAuditLogEntryCreate — sweep the last
     // 10 minutes of role grants so they are still caught. Best-effort;
@@ -205,7 +220,42 @@ async function main(): Promise<void> {
         .catch(() => undefined);
       return;
     }
-    if (!interaction.isChatInputCommand()) return;
+    if (!interaction.isChatInputCommand()) {
+      // /fg board emotes: the only modal this bot opens. Anything
+      // else is a modal from an old message — answer it instead of
+      // leaving it to fail.
+      if (interaction.isModalSubmit()) {
+        if (!interaction.customId.startsWith("fg-board-emotes:")) {
+          await interaction
+            .reply({
+              embeds: [wildMessageEmbed("That form isn't available anymore.")],
+              ephemeral: true,
+            })
+            .catch(() => undefined);
+          return;
+        }
+        try {
+          await handleBoardEmotesSubmit(interaction, store);
+        } catch (error) {
+          log(`Modal submit failed: ${describeDiscordError(error)}`);
+          const response = {
+            embeds: [
+              wildMessageEmbed(
+                "The bot couldn't complete that. Try again.",
+              ),
+            ],
+            ephemeral: true,
+          };
+          if (interaction.replied || interaction.deferred) {
+            await interaction.followUp(response).catch(() => undefined);
+          } else {
+            await interaction.reply(response).catch(() => undefined);
+          }
+        }
+        return;
+      }
+      return;
+    }
     // Slash registration is a full bulk overwrite (see ClientReady
     // above), so a command Discord still lists but this code no longer
     // knows — e.g. /logs from an older version — must never be left

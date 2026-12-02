@@ -42,11 +42,11 @@ import { WILD_ERROR_REPLY, WILD_KEEP_REPLY } from "./reply.js";
  *   "no FG role yet" note; Guard and Blacklist appear only when the
  *   user can use at least one of their commands), with buttons to jump
  *   to each one.
- * - Category: one field per visible command. FG has 17 subcommands for
- *   a fully privileged user, so it splits into 3 pages of 7, 7, and 3; for
- *   other users the pages are re-computed after filtering. Guard and
- *   Blacklist fit on one page. Buttons: [Prev] [Next] where there is
- *   another page, plus [Back].
+ * - Category: one field per visible command. FG has 25 subcommands for
+ *   a fully privileged user, so it splits into 4 pages of 7, 7, 7, and
+ *   4; for other users the pages are re-computed after filtering.
+ *   Guard and Blacklist fit on one page. Buttons: [Prev] [Next] where
+ *   there is another page, plus [Back].
  * - Single command: title is the command; fields are Syntax, What it
  *   does, Example. Button: [Back] to its category page. Asking for a
  *   command the user can't use gets "You can't use that command.",
@@ -474,6 +474,15 @@ const FG_ENTRIES: HelpEntry[] = [
     gate: "canShare",
   },
   {
+    key: "fg kick",
+    slash: "/fg kick @member",
+    prefix: ",fg kick @member",
+    purpose: "Remove a member from your FG role",
+    example: "/fg kick @Alex",
+    examplePrefix: ",fg kick @Alex",
+    gate: "canShare",
+  },
+  {
     key: "fg auth add",
     slash: "/fg auth add @member",
     prefix: ",fg auth add @member",
@@ -502,11 +511,11 @@ const FG_ENTRIES: HelpEntry[] = [
   },
   {
     key: "fg top",
-    slash: "/fg top",
-    prefix: ",fg top",
-    purpose: "Top FG crews and channels by activity",
-    example: "/fg top",
-    examplePrefix: ",fg top",
+    slash: "/fg top [type] [timeframe]",
+    prefix: ",fg top [messages|voice|daily|weekly|monthly]",
+    purpose: "Top FG crews by messages and voice (daily, weekly, monthly)",
+    example: "/fg top weekly",
+    examplePrefix: ",fg top voice",
     gate: "everyone",
   },
   {
@@ -552,6 +561,33 @@ const FG_ENTRIES: HelpEntry[] = [
     purpose: "Stop the weekly FG voice channel rotation",
     example: "/fg vc off",
     examplePrefix: ",fg vc off",
+    gate: "manageServer",
+  },
+  {
+    key: "fg board setup",
+    slash: "/fg board setup [#channel]",
+    prefix: ",fg board setup [#channel]",
+    purpose: "Post the daily FG leaderboards in a channel",
+    example: "/fg board setup #leaderboards",
+    examplePrefix: ",fg board setup #leaderboards",
+    gate: "manageServer",
+  },
+  {
+    key: "fg board off",
+    slash: "/fg board off",
+    prefix: ",fg board off",
+    purpose: "Stop auto-updating the posted FG leaderboards",
+    example: "/fg board off",
+    examplePrefix: ",fg board off",
+    gate: "manageServer",
+  },
+  {
+    key: "fg board emotes",
+    slash: "/fg board emotes [type]",
+    prefix: ",fg board emotes",
+    purpose: "Set custom rank emotes for a leaderboard (slash only)",
+    example: "/fg board emotes",
+    examplePrefix: ",fg board emotes",
     gate: "manageServer",
   },
 ];
@@ -625,6 +661,7 @@ const FG_SINGLE_WORDS: Record<string, string> = {
   list: "fg list",
   cleanup: "fg cleanup",
   share: "fg share",
+  kick: "fg kick",
   top: "fg top",
   me: "fg me",
   main: "fg main",

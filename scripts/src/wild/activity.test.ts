@@ -8,13 +8,17 @@ import { ConfigStore, GuildSettings } from "./config-store.js";
 import {
   ActivityStore,
   ActivityTracker,
+  datesForTimeframe,
   formatCount,
+  formatCountCommas,
   formatHours,
+  formatHoursOneDecimal,
   formatStatbotDate,
   formatVcDuration,
   pointsFor,
   rangeDates,
   sparkline,
+  timeframeResetMs,
   utcDateString,
 } from "./activity.js";
 
@@ -57,6 +61,11 @@ function makeSettings(partial: Partial<GuildSettings> = {}): GuildSettings {
     fgVcCategoryId: null,
     fgVcEnabled: false,
     fgVcLastRotationMs: null,
+    fgBoardEnabled: false,
+    fgBoardChannelId: null,
+    fgBoardMessageIds: { message: null, voice: null },
+    boardEmotesMessages: [],
+    boardEmotesVoice: [],
     fgMains: {},
     ...partial,
   };
@@ -322,6 +331,100 @@ test("rangeDates covers today plus the previous days", () => {
     utcDateString(T0 - DAY_MS),
     utcDateString(T0),
   ]);
+});
+
+test("Bleed formatters: commas for counts, one decimal for voice hours", () => {
+  assert.equal(formatCountCommas(0), "0");
+  assert.equal(formatCountCommas(999), "999");
+  assert.equal(formatCountCommas(1000), "1,000");
+  assert.equal(formatCountCommas(1510), "1,510");
+  assert.equal(formatCountCommas(1_500_000), "1,500,000");
+  assert.equal(formatHoursOneDecimal(0), "0.0");
+  assert.equal(formatHoursOneDecimal(60), "0.0");
+  assert.equal(formatHoursOneDecimal(1800), "0.5");
+  assert.equal(formatHoursOneDecimal(3600), "1.0");
+  assert.equal(formatHoursOneDecimal(5400), "1.5");
+  assert.equal(formatHoursOneDecimal(45_000), "12.5");
+});
+
+test("datesForTimeframe: daily is today, weekly is Monday to today, monthly is the 1st to today", () => {
+  // T0 is Tuesday 2026-12-01 noon UTC; its Monday is 2026-11-30.
+  assert.deepEqual(datesForTimeframe(T0, "daily"), ["2026-12-01"]);
+  assert.deepEqual(datesForTimeframe(T0, "weekly"), [
+    "2026-11-30",
+    "2026-12-01",
+  ]);
+  assert.deepEqual(datesForTimeframe(T0, "monthly"), ["2026-12-01"]);
+  // Sunday 2026-12-06: the week runs Monday 11-30 through Sunday 12-06.
+  const sunday = Date.UTC(2026, 11, 6, 15, 0, 0);
+  assert.deepEqual(datesForTimeframe(sunday, "weekly"), [
+    "2026-11-30",
+    "2026-12-01",
+    "2026-12-02",
+    "2026-12-03",
+    "2026-12-04",
+    "2026-12-05",
+    "2026-12-06",
+  ]);
+  assert.deepEqual(datesForTimeframe(sunday, "monthly"), [
+    "2026-12-01",
+    "2026-12-02",
+    "2026-12-03",
+    "2026-12-04",
+    "2026-12-05",
+    "2026-12-06",
+  ]);
+  // Monday 2026-11-30: the week is just today.
+  const monday = Date.UTC(2026, 10, 30, 9, 0, 0);
+  assert.deepEqual(datesForTimeframe(monday, "weekly"), ["2026-11-30"]);
+  assert.deepEqual(datesForTimeframe(monday, "monthly"), [
+    "2026-11-01",
+    "2026-11-02",
+    "2026-11-03",
+    "2026-11-04",
+    "2026-11-05",
+    "2026-11-06",
+    "2026-11-07",
+    "2026-11-08",
+    "2026-11-09",
+    "2026-11-10",
+    "2026-11-11",
+    "2026-11-12",
+    "2026-11-13",
+    "2026-11-14",
+    "2026-11-15",
+    "2026-11-16",
+    "2026-11-17",
+    "2026-11-18",
+    "2026-11-19",
+    "2026-11-20",
+    "2026-11-21",
+    "2026-11-22",
+    "2026-11-23",
+    "2026-11-24",
+    "2026-11-25",
+    "2026-11-26",
+    "2026-11-27",
+    "2026-11-28",
+    "2026-11-29",
+    "2026-11-30",
+  ]);
+});
+
+test("timeframeResetMs: next UTC midnight, next Monday, 1st of next month", () => {
+  // T0 is Tuesday 2026-12-01 noon UTC.
+  assert.equal(timeframeResetMs(T0, "daily"), Date.UTC(2026, 11, 2));
+  assert.equal(timeframeResetMs(T0, "weekly"), Date.UTC(2026, 11, 7));
+  assert.equal(timeframeResetMs(T0, "monthly"), Date.UTC(2027, 0, 1));
+  // Sunday 2026-12-06: the weekly reset is still the next Monday.
+  const sunday = Date.UTC(2026, 11, 6, 15, 0, 0);
+  assert.equal(timeframeResetMs(sunday, "weekly"), Date.UTC(2026, 11, 7));
+  assert.equal(timeframeResetMs(sunday, "monthly"), Date.UTC(2027, 0, 1));
+  // Monday 2026-11-30: the weekly reset is 7 days out, the monthly
+  // reset is the next day (Dec 1).
+  const monday = Date.UTC(2026, 10, 30, 9, 0, 0);
+  assert.equal(timeframeResetMs(monday, "weekly"), Date.UTC(2026, 11, 7));
+  assert.equal(timeframeResetMs(monday, "monthly"), Date.UTC(2026, 11, 1));
 });
 
 // ---------------------------------------------------------------------------

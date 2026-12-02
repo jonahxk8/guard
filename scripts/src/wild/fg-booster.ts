@@ -13,9 +13,13 @@ import {
   GuildMember,
   InteractionCollector,
   Message,
+  ModalBuilder,
+  ModalSubmitInteraction,
   PermissionFlagsBits,
   Role,
   SlashCommandBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } from "discord.js";
 import { ConfigStore, GuildSettings } from "./config-store.js";
 import {
@@ -28,6 +32,7 @@ import {
   rangeDates,
   resolveMainFgRole,
   sparkline,
+  type LeaderboardTimeframe,
 } from "./activity.js";
 import {
   DEFAULT_AVATAR_COLOR,
@@ -63,6 +68,13 @@ import {
   type FgVcRotationResult,
   type FgVcSetupResult,
 } from "./fg-vc.js";
+import {
+  buildLeaderboardEmbeds,
+  disableFgBoards,
+  parseBoardEmotes,
+  setupFgBoards,
+  type LeaderboardType,
+} from "./fg-board.js";
 
 /**
  * FG roles, Bleed booster-role style.
@@ -99,6 +111,14 @@ import {
  * becomes their main automatically, accepting a shared role offers
  * a chooser when they already have a main, and they can switch it
  * later with /fg main (or ,main).
+ *
+ * FG activity leaderboards are Bleed-style, not Statbot: /fg top
+ * shows daily / weekly / monthly crew boards (message + voice, top
+ * 10, rank badges, reset line), and /fg board setup posts the daily
+ * boards in a channel where they refresh every 10 minutes. Admins
+ * can set custom rank emotes per board type with /fg board emotes
+ * (a modal, slash only — the prefix version just says to use the
+ * slash command). /fg me stays the Statbot-style personal card.
  *
  * All slash replies are ephemeral embeds (short text in the description
  * of a colorless embed), except /fg list (colorless field embeds, no
@@ -383,6 +403,14 @@ export const fgCommand = new SlashCommandBuilder()
         option.setName("member").setDescription("Member to offer the role to").setRequired(true),
       ),
   )
+  .addSubcommand((command) =>
+    command
+      .setName("kick")
+      .setDescription("Remove a member from your FG role")
+      .addUserOption((option) =>
+        option.setName("member").setDescription("Member to remove from the role").setRequired(true),
+      ),
+  )
   .addSubcommandGroup((group) =>
     group
       .setName("auth")
@@ -438,8 +466,65 @@ export const fgCommand = new SlashCommandBuilder()
           .setDescription("Stop the weekly FG voice channel rotation"),
       ),
   )
+  .addSubcommandGroup((group) =>
+    group
+      .setName("board")
+      .setDescription("Auto-posted FG leaderboards, Bleed-style")
+      .addSubcommand((command) =>
+        command
+          .setName("setup")
+          .setDescription("Post the daily FG leaderboards in a channel")
+          .addChannelOption((option) =>
+            option
+              .setName("channel")
+              .setDescription("Channel for the leaderboards (default: this channel)")
+              .addChannelTypes(ChannelType.GuildText),
+          ),
+      )
+      .addSubcommand((command) =>
+        command
+          .setName("off")
+          .setDescription("Stop auto-updating the posted FG leaderboards"),
+      )
+      .addSubcommand((command) =>
+        command
+          .setName("emotes")
+          .setDescription("Set custom rank emotes for a leaderboard")
+          .addStringOption((option) =>
+            option
+              .setName("type")
+              .setDescription("Leaderboard to set emotes for (default: messages)")
+              .addChoices(
+                { name: "Messages", value: "messages" },
+                { name: "Voice", value: "voice" },
+              ),
+          ),
+      ),
+  )
   .addSubcommand((command) =>
-    command.setName("top").setDescription("Top FG crews and channels by activity"),
+    command
+      .setName("top")
+      .setDescription("Top FG crews by messages and voice, Bleed-style")
+      .addStringOption((option) =>
+        option
+          .setName("type")
+          .setDescription("Which board to show (default: both)")
+          .addChoices(
+            { name: "Messages", value: "messages" },
+            { name: "Voice", value: "voice" },
+            { name: "Both", value: "both" },
+          ),
+      )
+      .addStringOption((option) =>
+        option
+          .setName("timeframe")
+          .setDescription("Which window to show (default: daily)")
+          .addChoices(
+            { name: "Daily", value: "daily" },
+            { name: "Weekly", value: "weekly" },
+            { name: "Monthly", value: "monthly" },
+          ),
+      ),
   )
   .addSubcommand((command) =>
     command
@@ -1655,6 +1740,104 @@ async function handleDropCommand(
 }
 
 /**
+ * /fg kick @member — remove a holder from an FG role. The FG role's
+ * owner, or a member authorised to share that role (isFgSharer),
+ * may kick; the role is worked out from the caller exactly like
+ * /fg share. Server admins and whitelisted members who neither own
+ * the role nor are authed to share it cannot use it, and the failure
+ * replies with an ephemeral error, like /fg share — it is not
+ * silently ignored (kick is an owner/auth command, not an admin one).
+ * No Yes/No confirmation: kicking is reversible by re-sharing the
+ * role, so it is direct like /fg auth remove (unlike /fg remove,
+ * which deletes the whole role and confirms first). Kick removes the
+ * ROLE only — the target keeps any authorisation to share it
+ * (symmetric with /fg auth remove, which keeps the role). Points
+ * stay with the crew, exactly as when a holder drops or loses the
+ * role: past activity is never rewritten, and a kicked member's main
+ * is repaired to the next credited role, like drop. The kicked
+ * member gets a one-line DM naming the role and who removed them; a
+ * failed DM (closed DMs) is logged and never fails the kick.
+ */
+async function handleKickCommand(
+  interaction: ChatInputCommandInteraction,
+  store: ConfigStore,
+): Promise<void> {
+  const guild = interaction.guild!;
+  const settings = store.get(guild.id);
+  // Fresh fetch for the requester: kick access is an authorisation
+  // decision, so a cached member could still show a whitelisted role
+  // that was already removed.
+  const requester = await fetchMemberFresh(guild, interaction.user.id);
+  if (!requester) {
+    await replyText(interaction, "You need to be a member of this server first.");
+    return;
+  }
+  const resolved = resolveKickRole(guild, requester, settings);
+  if ("error" in resolved) {
+    await replyText(interaction, resolved.error);
+    return;
+  }
+  const role = resolved.role;
+  const memberUser = interaction.options.getUser("member", true);
+  const target = await guild.members.fetch(memberUser.id).catch(() => null);
+  if (!target) {
+    await replyText(interaction, "That person must be a member of this server first.");
+    return;
+  }
+  if (settings.fgRoleOwners[role.id] === target.id) {
+    await replyText(interaction, "You can't kick the FG role owner.");
+    return;
+  }
+  if (target.id === interaction.user.id) {
+    await replyText(interaction, "Use /fg drop to give back your own role.");
+    return;
+  }
+  if (!target.roles.cache.has(role.id)) {
+    await replyText(
+      interaction,
+      `${memberDisplayName(target)} doesn't have ${roleDisplayName(role)}.`,
+    );
+    return;
+  }
+  try {
+    await target.roles.remove(role, `FG role kicked by ${interaction.user.id}`);
+  } catch {
+    await replyText(
+      interaction,
+      "The bot couldn't remove that FG role. Ask server staff to check its role order and permissions.",
+    );
+    return;
+  }
+  // Kicking their main repairs it to the next credited role, like drop.
+  if (settings.fgMains?.[target.id] === role.id) {
+    await repairMemberMain(store, guild, target.id);
+  }
+  // The kicked member hears about it in one line — the role, and who
+  // removed them (the kicker's server display name). A failed DM
+  // (closed DMs) is logged and never breaks the kick.
+  await target
+    .send({
+      embeds: [
+        wildMessageEmbed(
+          `${requester.displayName} removed you from the FG role ${roleDisplayName(role)}.`,
+        ),
+      ],
+      allowedMentions: { parse: [] },
+    })
+    .catch((error: unknown) => {
+      console.error(
+        "[wild] fg kick: could not DM the kicked member:",
+        describeDiscordError(error),
+      );
+    });
+  await replyText(
+    interaction,
+    `${memberDisplayName(target)} no longer has ${roleDisplayName(role)}.`,
+    false,
+  );
+}
+
+/**
  * /fg members — who currently holds the caller's FG role, owner
  * first (marked), then the other members, plain display names, one
  * per line. The role is worked out from the caller, exactly like
@@ -2172,6 +2355,50 @@ function resolveShareRole(
   return {
     error:
       `You can share more than one FG role: ${names.join(", ")}` +
+      (extra > 0 ? `, and ${extra} more` : "") +
+      ". The bot can't pick one for you.",
+  };
+}
+
+/**
+ * Which FG role a kick is about: the caller's own role first,
+ * otherwise the one FG role they are authorised to share
+ * (isFgSharer). Deliberately stricter than resolveShareRole: the
+ * server owner and staff admins are NOT admitted here — kicking
+ * someone out of a crew is that crew's business, not a server-admin
+ * power, so an admin who neither owns the role nor is authed to
+ * share it cannot kick from it. (A whitelisted member IS an
+ * authorised sharer for every role — isFgSharer says so — unless
+ * they own a different FG role, in which case they share nothing
+ * else.) Zero roles and several roles fail exactly like share.
+ */
+function resolveKickRole(
+  guild: Guild,
+  requester: GuildMember,
+  settings: GuildSettings,
+): { role: Role } | { error: string } {
+  const own = findOwnFgRole(guild, settings, requester.id);
+  if (own) return { role: own.role };
+  const kickable: Role[] = [];
+  for (const roleId of Object.keys(settings.fgRoles)) {
+    const role = guild.roles.cache.get(roleId);
+    if (!role) continue;
+    if (isFgSharer(requester, roleId, settings)) {
+      kickable.push(role);
+    }
+  }
+  if (kickable.length === 1) return { role: kickable[0] };
+  if (kickable.length === 0) {
+    return {
+      error:
+        "You aren't authorised to kick anyone from an FG role. Only the FG role owner and people authed to share it can kick members.",
+    };
+  }
+  const names = kickable.slice(0, 10).map((role) => roleMention(role));
+  const extra = kickable.length - names.length;
+  return {
+    error:
+      `You can kick from more than one FG role: ${names.join(", ")}` +
       (extra > 0 ? `, and ${extra} more` : "") +
       ". The bot can't pick one for you.",
   };
@@ -2752,6 +2979,22 @@ async function handleShareCommand(
  * everyone: it is a read-only board. The top-10 list stays all-time
  * (as before); the four top-3 lists are the last 14 days.
  */
+/**
+ * /fg top [type] [timeframe] — the FG leaderboards, Bleed-style:
+ * two embeds in one reply, "Daily Message Leaderboard" + "Daily
+ * Voice Leaderboard" (titles change with the timeframe), top 10 FG
+ * crews by messages and by voice in the window, rank badges, bold
+ * counts, and a "Reset <t:unix:R>" footer. Daily = today (UTC),
+ * weekly = Monday through today, monthly = the 1st through today.
+ * Type filters to one board; timeframe picks the window; both
+ * default to both boards, daily. Open to everyone, ephemeral.
+ * Empty boards say "No activity yet." — there is no error for an
+ * empty window. Custom rank emotes (set with /fg board emotes)
+ * render verbatim when set for a rank, else the Unicode defaults.
+ * The old Statbot board is gone from /fg top: no top-3 lists, no
+ * top channels, no sparklines, no "Server Lookback" footer, no
+ * all-time top-10. /fg me is untouched — it stays the Statbot card.
+ */
 async function handleTopCommand(
   interaction: ChatInputCommandInteraction,
   store: ConfigStore,
@@ -2759,104 +3002,251 @@ async function handleTopCommand(
 ): Promise<void> {
   const guild = interaction.guild!;
   const settings = store.get(guild.id);
-  const roleIds = Object.keys(settings.fgRoles);
-  const top = activity.getTopCrews(guild.id, roleIds, 10);
-  if (top.length === 0) {
+  const type = (interaction.options.getString("type") ?? "both") as
+    | LeaderboardType
+    | "both";
+  const timeframe = (interaction.options.getString("timeframe") ??
+    "daily") as LeaderboardTimeframe;
+  const embeds = buildLeaderboardEmbeds(
+    guild,
+    activity,
+    Object.keys(settings.fgRoles),
+    timeframe,
+    Date.now(),
+    {
+      message: settings.boardEmotesMessages ?? [],
+      voice: settings.boardEmotesVoice ?? [],
+    },
+  );
+  const shown =
+    type === "messages"
+      ? [embeds.message]
+      : type === "voice"
+        ? [embeds.voice]
+        : [embeds.message, embeds.voice];
+  await interaction.reply({
+    embeds: shown,
+    ephemeral: true,
+    allowedMentions: { parse: [] },
+  });
+}
+
+/** Modal custom id for /fg board emotes: "fg-board-emotes:<type>". */
+const FG_BOARD_EMOTES_MODAL_ID = "fg-board-emotes";
+/** Text-input custom id inside that modal. */
+const FG_BOARD_EMOTES_INPUT_ID = "fg-board-emotes-input";
+
+/**
+ * /fg board emotes [type] — opens the custom-rank-emotes modal for
+ * one board type (messages by default). One paragraph field,
+ * prefilled with the current custom emotes for that type, one per
+ * line; placeholder explains one emoji per line, 1st–10th place,
+ * blank = default, and that a custom emoji must come from a server
+ * Wild is in (otherwise it renders as broken text).
+ *
+ * Admin-gated exactly like /fg board setup. The gate runs BEFORE
+ * any response: showModal has to be the interaction's first
+ * response, so this cannot defer first like setup/off — an
+ * unauthorised caller is silently ignored via requireManageServer.
+ */
+async function handleBoardEmotesCommand(
+  interaction: ChatInputCommandInteraction,
+  store: ConfigStore,
+): Promise<void> {
+  if (!(await requireManageServer(interaction))) return;
+  const guild = interaction.guild!;
+  // Modals need an interaction: a prefix message has none, so the
+  // prefix version (,fg board emotes) cannot open one. The fake
+  // interaction has no showModal — reply with a plain note telling
+  // the caller to use the slash command instead.
+  if (typeof interaction.showModal !== "function") {
     await replyText(
       interaction,
-      "No FG activity yet — chat or join VC with an FG role to get on the board.",
+      "Custom rank emotes need a pop-up form — use /fg board emotes instead.",
       false,
     );
     return;
   }
-  const roleNameOf = (roleId: string): string => {
-    const role = guild.roles.cache.get(roleId);
-    return role ? roleDisplayName(role) : `Deleted role \`${roleId}\``;
-  };
-  const dates14 = rangeDates(Date.now(), 14);
-  const topMessages = activity.getTopCrewsByStat(
-    guild.id,
-    roleIds,
-    3,
-    dates14,
-    "messages",
+  const type = (interaction.options.getString("type") ??
+    "messages") as LeaderboardType;
+  const settings = store.get(guild.id);
+  const current =
+    type === "messages"
+      ? (settings.boardEmotesMessages ?? [])
+      : (settings.boardEmotesVoice ?? []);
+  const modal = new ModalBuilder()
+    .setCustomId(`${FG_BOARD_EMOTES_MODAL_ID}:${type}`)
+    .setTitle(
+      type === "messages"
+        ? "Message Leaderboard Emotes"
+        : "Voice Leaderboard Emotes",
+    );
+  const input = new TextInputBuilder()
+    .setCustomId(FG_BOARD_EMOTES_INPUT_ID)
+    .setLabel("Emotes (one per line)")
+    .setStyle(TextInputStyle.Paragraph)
+    .setPlaceholder(
+      "One emoji per line, 1st-10th. Blank = default. Custom emoji must be from a server Wild is in.",
+    )
+    .setRequired(false);
+  const prefilled = current.join("\n");
+  if (prefilled) input.setValue(prefilled);
+  modal.addComponents(
+    new ActionRowBuilder<TextInputBuilder>().addComponents(input),
   );
-  const topVoice = activity.getTopCrewsByStat(
-    guild.id,
-    roleIds,
-    3,
-    dates14,
-    "vcSeconds",
+  await interaction.showModal(modal);
+}
+
+/**
+ * Modal submit for /fg board emotes (routed from wild.ts).
+ * Validates every line first — each non-blank line must be exactly
+ * one emoji (custom `<:name:id>` / `<a:name:id>` or a single
+ * Unicode emoji), at most 10 lines — and saves NOTHING when any
+ * line is bad: the ephemeral error names the bad line number. An
+ * empty field (or all blank lines) resets that type's list to the
+ * defaults. Fewer than 10 lines pad the rest with defaults at
+ * render time. The two types' lists are independent. On success,
+ * an ephemeral confirm naming the type; the boards pick the new
+ * emotes up at the next 10-minute refresh.
+ */
+export async function handleBoardEmotesSubmit(
+  interaction: ModalSubmitInteraction,
+  store: ConfigStore,
+): Promise<void> {
+  const guild = interaction.guild;
+  if (!guild) {
+    await interaction.reply({
+      embeds: [wildMessageEmbed("FG commands are only available inside a server.")],
+      ephemeral: true,
+    });
+    return;
+  }
+  const type = interaction.customId.split(":")[1] as LeaderboardType;
+  if (type !== "messages" && type !== "voice") return;
+  const typeName = type === "messages" ? "Message" : "Voice";
+  const value = interaction.fields.getTextInputValue(
+    FG_BOARD_EMOTES_INPUT_ID,
   );
-  const topChannels = activity.getTopChannels(guild.id, dates14, 3);
-  const fields: WildField[] = [
-    {
-      name: "Top Message Crews",
-      value:
-        topMessages.length > 0
-          ? topMessages
-              .map(
-                (entry, index) =>
-                  `${index + 1}. ${roleNameOf(entry.roleId)} — ${formatCount(entry.messages)} messages`,
-              )
-              .join("\n")
-          : "No activity yet.",
-    },
-    {
-      name: "Top Voice Crews",
-      value:
-        topVoice.length > 0
-          ? topVoice
-              .map(
-                (entry, index) =>
-                  `${index + 1}. ${roleNameOf(entry.roleId)} — ${formatHours(entry.vcSeconds)}`,
-              )
-              .join("\n")
-          : "No activity yet.",
-    },
-    {
-      name: "Top Message Channels",
-      value:
-        topChannels.text.length > 0
-          ? topChannels.text
-              .map(
-                (entry, index) =>
-                  `${index + 1}. ${textChannelStatLine(entry.channelId, entry.messages, guild)}`,
-              )
-              .join("\n")
-          : "No activity yet.",
-    },
-    {
-      name: "Top Voice Channels",
-      value:
-        topChannels.voice.length > 0
-          ? topChannels.voice
-              .map(
-                (entry, index) =>
-                  `${index + 1}. ${voiceChannelStatLine(entry.channelId, entry.vcSeconds, guild)}`,
-              )
-              .join("\n")
-          : "No activity yet.",
-    },
-    {
-      name: "Top 10 crews — all time",
-      value: top
-        .map(
-          (entry, index) =>
-            `${index + 1}. ${roleNameOf(entry.roleId)} — ${entry.points} pts (${formatCount(entry.messages)} messages, ${formatVcDuration(entry.vcSeconds)} in VC)`,
-        )
-        .join("\n"),
-    },
-  ];
+  const parsed = parseBoardEmotes(value);
+  if (!parsed.ok) {
+    await interaction.reply({
+      embeds: [
+        wildMessageEmbed(
+          `Line ${parsed.line} isn't a single emoji. Fix that line and try again — nothing was saved.`,
+        ),
+      ],
+      ephemeral: true,
+    });
+    return;
+  }
+  const settings = store.get(guild.id);
+  if (type === "messages") {
+    settings.boardEmotesMessages = parsed.emotes;
+  } else {
+    settings.boardEmotesVoice = parsed.emotes;
+  }
+  try {
+    await store.set(guild.id, settings);
+  } catch {
+    await interaction.reply({
+      embeds: [
+        wildMessageEmbed("Couldn't save the emotes. Try again."),
+      ],
+      ephemeral: true,
+    });
+    return;
+  }
   await interaction.reply({
     embeds: [
-      wildFieldEmbed("Top FG roles", fields, undefined, {
-        footerText: "Server Lookback: Last 14 days",
-      }),
+      wildMessageEmbed(
+        parsed.emotes.length === 0
+          ? `${typeName} leaderboard emotes reset to the defaults.`
+          : `${typeName} leaderboard emotes saved. They'll show on the boards at the next refresh.`,
+      ),
     ],
     ephemeral: true,
-    allowedMentions: { parse: [] },
   });
+}
+
+/**
+ * /fg board setup [#channel] / /fg board off — the auto-posted
+ * leaderboards (Bleed's automation, minimal version: daily only).
+ * Admin-gated exactly like /fg base: owner, staff admin role, or
+ * literal Manage Server. Unauthorised callers are silently ignored.
+ * Setup posts the daily message + voice boards as two public
+ * messages in the given channel (or this channel), stores their
+ * ids, and turns the 10-minute refresh on; re-running setup in
+ * another channel moves the boards. Off stops the refresh and
+ * leaves the posted messages in place. Posting can take longer
+ * than Discord's 3-second slash window — defer first (slash),
+ * reply by edit. The prefix fake has no deferReply, so this is a
+ * no-op there.
+ */
+async function handleBoardCommand(
+  interaction: ChatInputCommandInteraction,
+  store: ConfigStore,
+  activity: ActivityStore,
+): Promise<void> {
+  if (!(await requireManageServer(interaction))) return;
+  const guild = interaction.guild!;
+  const action = interaction.options.getSubcommand();
+  // The emotes modal must be the interaction's first response, so
+  // it branches off before the defer below.
+  if (action === "emotes") {
+    await handleBoardEmotesCommand(interaction, store);
+    return;
+  }
+  let deferred = false;
+  if (typeof interaction.deferReply === "function") {
+    await interaction.deferReply({ ephemeral: true });
+    deferred = true;
+  }
+  const boardReply = async (
+    content: string,
+    isError = false,
+  ): Promise<void> => {
+    if (deferred) {
+      if (isError) {
+        await interaction.followUp({
+          embeds: [wildMessageEmbed(content)],
+          ephemeral: true,
+          [WILD_ERROR_REPLY]: true,
+        } as Parameters<ChatInputCommandInteraction["followUp"]>[0]);
+      } else {
+        await interaction.editReply({ embeds: [wildMessageEmbed(content)] });
+      }
+    } else {
+      await replyText(interaction, content, isError);
+    }
+  };
+
+  if (action === "off") {
+    await disableFgBoards(store, guild.id);
+    await boardReply(
+      "FG leaderboards are off. The posted boards were left in place.",
+      false,
+    );
+    return;
+  }
+  if (action === "setup") {
+    const channel = interaction.options.getChannel("channel");
+    const channelId = channel ? channel.id : (interaction.channelId ?? null);
+    if (!channelId) {
+      await boardReply("Pick a channel: /fg board setup #channel.", true);
+      return;
+    }
+    const result = await setupFgBoards(guild, store, activity, channelId);
+    if (!result.ok) {
+      await boardReply(result.error ?? "Setup couldn't run.", true);
+      return;
+    }
+    await boardReply(
+      `FG leaderboards posted in <#${result.channelId}> — message and voice boards, refreshing every 10 minutes.`,
+      false,
+    );
+    return;
+  }
+  await boardReply("Use /help fg to see FG commands.", true);
 }
 
 /** Resolve a channel's name for the boards; null when it is gone. */
@@ -3383,6 +3773,10 @@ export async function handleFgCommand(
     await handleVcCommand(interaction, store, activity);
     return;
   }
+  if (group === "board") {
+    await handleBoardCommand(interaction, store, activity);
+    return;
+  }
   switch (action) {
     case "base":
       await handleBaseCommand(interaction, store);
@@ -3419,6 +3813,9 @@ export async function handleFgCommand(
       return;
     case "share":
       await handleShareCommand(interaction, store);
+      return;
+    case "kick":
+      await handleKickCommand(interaction, store);
       return;
     case "top":
       await handleTopCommand(interaction, store, activity);

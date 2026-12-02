@@ -79,6 +79,55 @@ export const ADMIN_ROLE_IDS: readonly string[] = [
 ];
 
 /**
+ * Whitelist entries baked into the bot, the same way ADMIN_ROLE_IDS
+ * is. The user asked for these two to be coded in (2026-12-01)
+ * instead of relying on the live /whitelist command: user
+ * 763299524789141525 (1umk) and role 1574497192390033438. They count
+ * as whitelisted in EVERY server the bot is in, survive any change
+ * to the saved config, and can only be removed by a code change plus
+ * a push. /whitelist in Discord still works for everything else.
+ * Removing one of these ids from the saved config removes nothing:
+ * every check below goes through the effective lists, never the raw
+ * config lists.
+ */
+export const BUILT_IN_WHITELIST_USER_IDS: readonly string[] = [
+  "763299524789141525",
+];
+
+export const BUILT_IN_WHITELIST_ROLE_IDS: readonly string[] = [
+  "1574497192390033438",
+];
+
+export function isBuiltInWhitelistedUser(userId: string): boolean {
+  return BUILT_IN_WHITELIST_USER_IDS.includes(userId);
+}
+
+export function isBuiltInWhitelistedRole(roleId: string): boolean {
+  return BUILT_IN_WHITELIST_ROLE_IDS.includes(roleId);
+}
+
+/**
+ * The whitelist as the bot actually enforces it: the saved config
+ * lists plus the built-in entries, de-duplicated. Every access
+ * check in the bot must use these (or isWhitelisted, which does)
+ * instead of reading settings.allowedUserIds / allowedRoleIds
+ * directly — that is how a coded-in entry survives being removed
+ * from the config, and how it counts in the guard's id-only fast
+ * path as well as in the member-based checks.
+ */
+export function effectiveWhitelistUserIds(
+  settings: GuildSettings,
+): string[] {
+  return [...new Set([...settings.allowedUserIds, ...BUILT_IN_WHITELIST_USER_IDS])];
+}
+
+export function effectiveWhitelistRoleIds(
+  settings: GuildSettings,
+): string[] {
+  return [...new Set([...settings.allowedRoleIds, ...BUILT_IN_WHITELIST_ROLE_IDS])];
+}
+
+/**
  * Server owner OR a holder of the staff admin role.
  * Admin-role holders can use the bot fully, exactly like the server
  * owner. Tolerant of partial/mock members: a member whose roles cannot
@@ -118,8 +167,8 @@ export function isWhitelisted(member: GuildMember, settings: GuildSettings): boo
   return (
     memberMatchesWhitelist(
       member,
-      settings.allowedUserIds,
-      settings.allowedRoleIds,
+      effectiveWhitelistUserIds(settings),
+      effectiveWhitelistRoleIds(settings),
     ) || isFgStaff(member, settings)
   );
 }

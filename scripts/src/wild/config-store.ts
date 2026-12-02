@@ -49,6 +49,28 @@ export interface GuildSettings {
   fgVcEnabled: boolean;
   /** When the FG VC rotation last ran (ms since epoch). Null = never. */
   fgVcLastRotationMs: number | null;
+  /**
+   * Auto-posted FG leaderboards (Bleed-style, daily only): whether
+   * the 10-minute refresh is on, which channel the boards live in,
+   * and the posted message ids (one per board). Messages are left in
+   * place when the boards are turned off, and re-posted when a
+   * stored message was deleted by hand.
+   */
+  fgBoardEnabled: boolean;
+  /** Channel the auto-posted boards live in. Null = not set up. */
+  fgBoardChannelId: string | null;
+  /** Posted board message ids: message board + voice board. */
+  fgBoardMessageIds: { message: string | null; voice: string | null };
+  /**
+   * Custom rank emotes for the auto-posted boards and /fg top,
+   * per board type, one string per rank (1st–10th). Empty string =
+   * the Unicode default for that rank; an empty array = all
+   * defaults. Set with /fg board emotes (a modal, slash only).
+   * A custom emoji must come from a server Wild is in, otherwise
+   * it renders as broken text — validation checks the format only.
+   */
+  boardEmotesMessages: string[];
+  boardEmotesVoice: string[];
 }
 
 export interface FgRoleAccess {
@@ -81,6 +103,11 @@ const emptySettings = (): GuildSettings => ({
   fgVcCategoryId: null,
   fgVcEnabled: false,
   fgVcLastRotationMs: null,
+  fgBoardEnabled: false,
+  fgBoardChannelId: null,
+  fgBoardMessageIds: { message: null, voice: null },
+  boardEmotesMessages: [],
+  boardEmotesVoice: [],
 });
 
 function parseOptionalSnowflake(
@@ -140,6 +167,35 @@ function parseFgVcChannels(value: unknown, guildId: string): Record<string, stri
     channels[roleId] = channelId;
   }
   return channels;
+}
+
+/** Auto-posted board message ids: message board + voice board. Undefined = neither posted. */
+function parseFgBoardMessageIds(
+  value: unknown,
+  guildId: string,
+): { message: string | null; voice: string | null } {
+  if (value === undefined) return { message: null, voice: null };
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`FG board message ids for server ${guildId} are invalid.`);
+  }
+  const candidate = value as Record<string, unknown>;
+  return {
+    message: parseOptionalSnowflake(candidate.message, "fgBoardMessageIds.message", guildId),
+    voice: parseOptionalSnowflake(candidate.voice, "fgBoardMessageIds.voice", guildId),
+  };
+}
+
+/** Optional list of strings (custom rank emotes). Undefined = []. Non-strings throw; extra entries past 10 are dropped. */
+function parseOptionalStringArray(
+  value: unknown,
+  field: string,
+  guildId: string,
+): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
+    throw new Error(`${field} for server ${guildId} is invalid.`);
+  }
+  return (value as string[]).slice(0, 10);
 }
 
 /** Optional boolean flag. Undefined = false. */
@@ -348,6 +404,30 @@ function parseSettings(value: unknown, guildId: string): GuildSettings {
       "fgVcLastRotationMs",
       guildId,
     ),
+    fgBoardEnabled: parseOptionalBoolean(
+      candidate.fgBoardEnabled,
+      "fgBoardEnabled",
+      guildId,
+    ),
+    fgBoardChannelId: parseOptionalSnowflake(
+      candidate.fgBoardChannelId,
+      "fgBoardChannelId",
+      guildId,
+    ),
+    fgBoardMessageIds: parseFgBoardMessageIds(
+      candidate.fgBoardMessageIds,
+      guildId,
+    ),
+    boardEmotesMessages: parseOptionalStringArray(
+      candidate.boardEmotesMessages,
+      "boardEmotesMessages",
+      guildId,
+    ),
+    boardEmotesVoice: parseOptionalStringArray(
+      candidate.boardEmotesVoice,
+      "boardEmotesVoice",
+      guildId,
+    ),
   };
 }
 
@@ -465,6 +545,14 @@ export class ConfigStore {
           fgVcCategoryId: current.fgVcCategoryId ?? null,
           fgVcEnabled: current.fgVcEnabled ?? false,
           fgVcLastRotationMs: current.fgVcLastRotationMs ?? null,
+          fgBoardEnabled: current.fgBoardEnabled ?? false,
+          fgBoardChannelId: current.fgBoardChannelId ?? null,
+          fgBoardMessageIds: {
+            message: current.fgBoardMessageIds?.message ?? null,
+            voice: current.fgBoardMessageIds?.voice ?? null,
+          },
+          boardEmotesMessages: [...(current.boardEmotesMessages ?? [])],
+          boardEmotesVoice: [...(current.boardEmotesVoice ?? [])],
         }
       : emptySettings();
   }
@@ -509,6 +597,14 @@ export class ConfigStore {
       fgVcCategoryId: next.fgVcCategoryId ?? null,
       fgVcEnabled: next.fgVcEnabled ?? false,
       fgVcLastRotationMs: next.fgVcLastRotationMs ?? null,
+      fgBoardEnabled: next.fgBoardEnabled ?? false,
+      fgBoardChannelId: next.fgBoardChannelId ?? null,
+      fgBoardMessageIds: {
+        message: next.fgBoardMessageIds?.message ?? null,
+        voice: next.fgBoardMessageIds?.voice ?? null,
+      },
+      boardEmotesMessages: [...(next.boardEmotesMessages ?? [])],
+      boardEmotesVoice: [...(next.boardEmotesVoice ?? [])],
     });
 
     const snapshot: PersistedConfig = {

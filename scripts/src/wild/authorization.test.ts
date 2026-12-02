@@ -3,13 +3,18 @@ import test from "node:test";
 import { Guild, GuildMember } from "discord.js";
 import {
   ADMIN_ROLE_IDS,
+  BUILT_IN_WHITELIST_ROLE_IDS,
+  BUILT_IN_WHITELIST_USER_IDS,
   canAssignFgRole,
   canAuthFgRole,
   canShareFgRole,
+  effectiveWhitelistRoleIds,
+  effectiveWhitelistUserIds,
   fetchMemberFresh,
   isBotAdmin,
   isFgSharer,
   isFgStaff,
+  isWhitelisted,
 } from "./authorization.js";
 import { FgRoleAccess, GuildSettings } from "./config-store.js";
 
@@ -49,6 +54,11 @@ function makeSettings(access: FgRoleAccess): GuildSettings {
     fgVcCategoryId: null,
     fgVcEnabled: false,
     fgVcLastRotationMs: null,
+    fgBoardEnabled: false,
+    fgBoardChannelId: null,
+    fgBoardMessageIds: { message: null, voice: null },
+    boardEmotesMessages: [],
+    boardEmotesVoice: [],
     fgMains: {},
   };
 }
@@ -229,4 +239,92 @@ test("fetchMemberFresh returns null when the fetch fails", async () => {
   } as unknown as Guild;
 
   assert.equal(await fetchMemberFresh(guild, MEMBER_ID), null);
+});
+
+test("built-in whitelist: coded-in user and role count with an empty config", () => {
+  const settings = makeSettings({
+    assignUserIds: [],
+    assignRoleIds: [],
+    shareUserIds: [],
+    shareRoleIds: [],
+  });
+  // The built-in user is whitelisted even with nothing in the config.
+  assert.equal(
+    isWhitelisted(makeMember(BUILT_IN_WHITELIST_USER_IDS[0]), settings),
+    true,
+  );
+  // So is a member holding the built-in role.
+  assert.equal(
+    isWhitelisted(
+      makeMember(MEMBER_ID, [...BUILT_IN_WHITELIST_ROLE_IDS]),
+      settings,
+    ),
+    true,
+  );
+  // Anyone else is not.
+  assert.equal(isWhitelisted(makeMember(MEMBER_ID), settings), false);
+  // The effective lists include the built-ins.
+  assert.deepEqual(effectiveWhitelistUserIds(settings), [
+    ...BUILT_IN_WHITELIST_USER_IDS,
+  ]);
+  assert.deepEqual(effectiveWhitelistRoleIds(settings), [
+    ...BUILT_IN_WHITELIST_ROLE_IDS,
+  ]);
+  // De-duplicated when the config already lists them: removing the
+  // config copy must not remove the access.
+  settings.allowedUserIds.push(BUILT_IN_WHITELIST_USER_IDS[0]);
+  settings.allowedRoleIds.push(BUILT_IN_WHITELIST_ROLE_IDS[0]);
+  assert.deepEqual(effectiveWhitelistUserIds(settings), [
+    ...BUILT_IN_WHITELIST_USER_IDS,
+  ]);
+  assert.deepEqual(effectiveWhitelistRoleIds(settings), [
+    ...BUILT_IN_WHITELIST_ROLE_IDS,
+  ]);
+  settings.allowedUserIds = [];
+  settings.allowedRoleIds = [];
+  assert.equal(
+    isWhitelisted(makeMember(BUILT_IN_WHITELIST_USER_IDS[0]), settings),
+    true,
+  );
+  assert.equal(
+    isWhitelisted(
+      makeMember(MEMBER_ID, [...BUILT_IN_WHITELIST_ROLE_IDS]),
+      settings,
+    ),
+    true,
+  );
+});
+
+test("built-in whitelisted user can share an FG role they do not own", () => {
+  const settings = makeSettings({
+    assignUserIds: [],
+    assignRoleIds: [],
+    shareUserIds: [],
+    shareRoleIds: [],
+  });
+  assert.equal(
+    isFgSharer(makeMember(BUILT_IN_WHITELIST_USER_IDS[0]), FG_ROLE_ID, settings),
+    true,
+  );
+});
+
+test("built-in whitelist does not override the FG-owner rule", () => {
+  const settings = makeSettings({
+    assignUserIds: [],
+    assignRoleIds: [],
+    shareUserIds: [],
+    shareRoleIds: [],
+  });
+  // The built-in user owns an FG role: they share only that role, even
+  // though the whitelist would otherwise let them share any role.
+  settings.fgRoleOwners = { [FG_ROLE_ID]: BUILT_IN_WHITELIST_USER_IDS[0] };
+  const otherRoleId = "777777777777777777";
+  assert.equal(
+    isFgSharer(makeMember(BUILT_IN_WHITELIST_USER_IDS[0]), otherRoleId, settings),
+    false,
+  );
+  assert.equal(
+    isFgSharer(makeMember(BUILT_IN_WHITELIST_USER_IDS[0]), FG_ROLE_ID, settings),
+    true,
+  );
 });

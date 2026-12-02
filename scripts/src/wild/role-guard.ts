@@ -15,7 +15,7 @@ import {
 } from "./names.js";
 import { wildFieldEmbed } from "./embeds.js";
 import { describeDiscordError } from "./reply.js";
-import { canAssignFgRole, fetchBotMemberFresh, fetchMemberFresh, isBotAdmin, isFgSharer, memberMatchesWhitelist } from "./authorization.js";
+import { canAssignFgRole, effectiveWhitelistRoleIds, effectiveWhitelistUserIds, fetchBotMemberFresh, fetchMemberFresh, isBotAdmin, isFgSharer, memberMatchesWhitelist } from "./authorization.js";
 import {
   REPEAT_OFFENDER_THRESHOLD,
   getOffenseCount,
@@ -403,15 +403,17 @@ function isAllowedById(
     // FG roles: whitelisted staff, the FG role's owner, and authorised
     // sharers may all grant the role — by id, before any member fetch.
     // Manage Roles alone authorises nothing: it is never checked here.
+    // The whitelist check is the effective list, so a coded-in
+    // whitelisted user counts on this id-only fast path too.
     return (
       settings.fgStaffUserIds.includes(actorId) ||
       fgAccess.assignUserIds.includes(actorId) ||
-      settings.allowedUserIds.includes(actorId) ||
+      effectiveWhitelistUserIds(settings).includes(actorId) ||
       settings.fgRoleOwners[roleId] === actorId ||
       (settings.fgRoleSharers[roleId] ?? []).includes(actorId)
     );
   }
-  return settings.allowedUserIds.includes(actorId);
+  return effectiveWhitelistUserIds(settings).includes(actorId);
 }
 
 async function isAllowedForRole(
@@ -440,7 +442,7 @@ async function isAllowedForRole(
       canAssignFgRole(actor, roleId, settings)
     );
   }
-  return memberMatchesWhitelist(actor, [], settings.allowedRoleIds);
+  return memberMatchesWhitelist(actor, [], effectiveWhitelistRoleIds(settings));
 }
 
 function createBlockedAssignmentEmbed(
@@ -598,10 +600,12 @@ async function logAuthorizedGrants(
     });
     if (loggable.length === 0) continue;
     // Strictly the whitelist: allowedUserIds, or a whitelisted role.
-    // FG staff is a different list and does not count here.
+    // FG staff is a different list and does not count here. Effective
+    // lists, so a coded-in whitelisted giver's grant logs as
+    // authorised too.
     const whitelisted =
-      settings.allowedUserIds.includes(actorId) ||
-      memberMatchesWhitelist(actor, [], settings.allowedRoleIds);
+      effectiveWhitelistUserIds(settings).includes(actorId) ||
+      memberMatchesWhitelist(actor, [], effectiveWhitelistRoleIds(settings));
     if (!whitelisted) continue;
     await sendLog(
       guild,

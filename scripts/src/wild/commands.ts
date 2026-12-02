@@ -12,7 +12,7 @@ import {
 } from "discord.js";
 import { ConfigStore, GuildSettings, blacklistCount, blacklistEntries, isBlacklisted } from "./config-store.js";
 import { wildFieldEmbed, wildMessageEmbed } from "./embeds.js";
-import { BUILT_IN_WHITELIST_ROLE_IDS, BUILT_IN_WHITELIST_USER_IDS, effectiveWhitelistRoleIds, effectiveWhitelistUserIds, fetchMemberFresh, isBotAdmin, isBuiltInWhitelistedRole, isBuiltInWhitelistedUser, isWhitelisted } from "./authorization.js";
+import { fetchMemberFresh, isBotAdmin, isBuiltInWhitelistedRole, isBuiltInWhitelistedUser, isWhitelisted } from "./authorization.js";
 import {
   channelDisplayName,
   memberDisplayName,
@@ -700,16 +700,10 @@ async function handleStatusCommand(
   if (settings.protectedRoleIds.length > protectedRoles.length) {
     protectedRoles.push(`…and ${settings.protectedRoleIds.length - protectedRoles.length} more.`);
   }
-  const whitelistedUsers = effectiveWhitelistUserIds(settings);
-  const whitelistedRoles = effectiveWhitelistRoleIds(settings);
-  // The coded-in entries, so the user can see why someone has access
-  // without digging through the config. Mentions render as names in
-  // Discord; a config entry that duplicates a built-in one is listed
-  // once, as built in.
-  const builtInWhitelist = [
-    ...BUILT_IN_WHITELIST_USER_IDS.map((id) => `<@${id}> (built in)`),
-    ...BUILT_IN_WHITELIST_ROLE_IDS.map((id) => `<@&${id}> (built in)`),
-  ].join(", ");
+  // Counts are config-only on purpose: the coded-in whitelist entries
+  // are hidden from /status (not listed or counted).
+  const whitelistedUsers = settings.allowedUserIds;
+  const whitelistedRoles = settings.allowedRoleIds;
   const fields: { name: string; value: string }[] = [
     {
       name: `Protected roles (${settings.protectedRoleIds.length})`,
@@ -724,9 +718,6 @@ async function handleStatusCommand(
       name: "Whitelisted",
       value: `${whitelistedUsers.length} members, ${whitelistedRoles.length} roles`,
     },
-    ...(builtInWhitelist
-      ? [{ name: "Built-in whitelist", value: builtInWhitelist }]
-      : []),
     { name: "Blacklisted", value: `${blacklistCount(settings)}` },
     {
       name: "Alerts",

@@ -109,8 +109,8 @@ same behavior, same handler. Prefix examples use mentions or raw IDs.
   whitelist someone, or remove them (tap again). Two entries are
   coded into the bot instead of the saved config: user
   763299524789141525 (1umk) and role 1574497192390033438. They count
-  as whitelisted in every server, survive config changes, and show in
-  `/status` as "(built in)". `/whitelist` on one of them refuses —
+  as whitelisted in every server, survive config changes, and are
+  hidden from `/status` (not listed or counted). `/whitelist` on one of them refuses —
   it can only be removed by a code change. Whitelisted members can
   share and kick from any FG role (see `/fg kick` below), so a
   whitelisted role hands that power to everyone holding it.

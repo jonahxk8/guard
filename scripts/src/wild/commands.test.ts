@@ -497,12 +497,10 @@ test("/status shows protected, FG, whitelisted — and no command list", async (
   );
   assert.equal(fields["Protected roles (1)"], `<@&${ROLE_ID}>`);
   assert.equal(fields["FG roles"], "1");
-  // Effective counts: the config user plus the built-in user and role.
-  assert.equal(fields["Whitelisted"], "2 members, 1 roles");
-  assert.equal(
-    fields["Built-in whitelist"],
-    "<@763299524789141525> (built in), <@&1574497192390033438> (built in)",
-  );
+  // Config-only counts: the coded-in whitelist entries are hidden
+  // from /status — not listed, not counted.
+  assert.equal(fields["Whitelisted"], "1 members, 0 roles");
+  assert.equal(fields["Built-in whitelist"], undefined);
   assert.equal(fields["Blacklisted"], "0");
   assert.equal(fields["Bot"], "Ready");
   assert.equal(embed?.description, undefined);
